@@ -1,8 +1,12 @@
 package dev.vibetranslate.common.ux
 
+import com.mojang.blaze3d.platform.InputConstants
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.hook.InboundChatHook
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
+import dev.vibetranslate.core.auth.AuthEndpoints
+import dev.vibetranslate.core.auth.AuthProviderId
+import dev.vibetranslate.core.auth.LoopbackPkceAuthenticator
 import dev.vibetranslate.core.model.Languages
 import dev.vibetranslate.core.model.OutboundPolicy
 import dev.vibetranslate.core.model.VibeTone
@@ -22,16 +26,21 @@ import net.minecraft.client.gui.screens.ChatScreen
 import net.minecraft.network.chat.Component
 
 /**
- * Zero-GUI Outbound Chat Micro-Interaction Controller:
- * 1. Backtick `` ` `` single-message escape hatch.
- * 2. 450ms sliding-window Triple-Space shortcut (auto-deletes 3 trailing spaces & summons policy capsule).
- * 3. Translucent 3-option capsule bar directly above chat input (`[1] ALWAYS · [2] CONTEXTUAL · [3] NEVER`).
- * 4. Client-side pre-send translation dispatch (preserving valid 1.19.1+ chat cryptographic signing!).
+ * Zero-GUI Outbound Chat & PKCE Micro-Interaction Controller:
+ * 1. Double-backtick `` ``status `` / `` ``login `` / `` ``logout `` local zero-GUI micro-commands (never sent to server).
+ * 2. Single-backtick `` ` `` single-message escape hatch.
+ * 3. 450ms sliding-window Triple-Space shortcut (auto-deletes trailing spaces & summons policy + PKCE capsule).
+ * 4. Translucent capsule bar directly above chat input (`[1] ALWAYS · [2] CONTEXTUAL · [3] NEVER · [4] ⚡ 升舱`).
  */
 object OutboundChatCapsuleController {
 
+    private sealed interface CapsuleAction {
+        data class SelectPolicy(val policy: OutboundPolicy) : CapsuleAction
+        data object TriggerPkceUpgrade : CapsuleAction
+    }
+
     private data class CapsuleHitBox(
-        val policy: OutboundPolicy,
+        val action: CapsuleAction,
         val label: String,
         val x1: Int,
         val y1: Int,
@@ -43,6 +52,8 @@ object OutboundChatCapsuleController {
         fun fillRect(x1: Int, y1: Int, x2: Int, y2: Int, argb: Int)
         fun drawText(font: Font, text: Component, x: Int, y: Int, argb: Int)
     }
+
+    private const val KEY_4: Int = InputConstants.KEY_4
 
     private val tripleSpaceDetector = TripleSpaceDetector(windowMillis = 450L)
 
@@ -58,6 +69,9 @@ object OutboundChatCapsuleController {
     @Volatile
     private var translatingStatusText: String? = null
 
+    @Volatile
+    private var pkceInProgress: Boolean = false
+
     private var currentHitBoxes: List<CapsuleHitBox> = emptyList()
 
     fun onChatScreenClosed() {
@@ -67,13 +81,10 @@ object OutboundChatCapsuleController {
         tripleSpaceDetector.reset()
     }
 
-    /**
-     * Handles keyboard events in [ChatScreen]. Returns `true` if consumed (cancelling vanilla handling).
-     */
     fun onKeyPressed(screen: ChatScreen, inputBox: EditBox?, keyCode: Int): Boolean {
         if (inputBox == null) return false
 
-        // 1. Capsule active shortcuts: [1] ALWAYS, [2] CONTEXTUAL, [3] NEVER, [ESC] dismiss capsule
+        // 1. Capsule active shortcuts: [1] ALWAYS, [2] CONTEXTUAL, [3] NEVER, [4] PKCE Upgrade, [ESC] dismiss
         if (capsuleVisible) {
             when (keyCode) {
                 PlatformInputBridge.KEY_1 -> {
@@ -88,6 +99,11 @@ object OutboundChatCapsuleController {
                     applyPolicySelection(screen, inputBox, OutboundPolicy.NEVER)
                     return true
                 }
+                KEY_4 -> {
+                    capsuleVisible = false
+                    startPkceUpgradeFlow(preferredProvider = null)
+                    return true
+                }
                 PlatformInputBridge.KEY_ESCAPE -> {
                     capsuleVisible = false
                     interceptedDraftPendingSend = null
@@ -100,9 +116,6 @@ object OutboundChatCapsuleController {
         if (keyCode == PlatformInputBridge.KEY_SPACE) {
             val imeActive = PlatformInputBridge.isImeComposing(inputBox)
             if (tripleSpaceDetector.onSpacePressed(isImeComposing = imeActive)) {
-                // Note: keyPressed in ChatScreen runs BEFORE charTyped inserts the 3rd space,
-                // so up to 2 spaces were already inserted in inputBox; strip up to 3 trailing spaces cleanly
-                // and consume this 3rd Space press so it is never inserted!
                 val currentVal = inputBox.value
                 val cursor = inputBox.cursorPosition
                 val (cleaned, newCursor) = tripleSpaceDetector.stripMisTypedSpaces(currentVal, cursor, maxSpaces = 3)
@@ -122,14 +135,10 @@ object OutboundChatCapsuleController {
             return handleEnterSubmission(screen, inputBox)
         }
 
-        // Any other key resets the consecutive Space streak
         tripleSpaceDetector.onNonSpaceKeyPressed()
         return false
     }
 
-    /**
-     * Handles mouse clicks on the floating capsule bar options.
-     */
     fun onMouseClicked(screen: ChatScreen, inputBox: EditBox?, mouseX: Double, mouseY: Double, button: Int): Boolean {
         if (!capsuleVisible || button != 0 || inputBox == null) return false
         val mx = mouseX.toInt()
@@ -138,13 +147,16 @@ object OutboundChatCapsuleController {
             mx in box.x1..box.x2 && my in box.y1..box.y2
         } ?: return false
 
-        applyPolicySelection(screen, inputBox, hit.policy)
+        when (val act = hit.action) {
+            is CapsuleAction.SelectPolicy -> applyPolicySelection(screen, inputBox, act.policy)
+            CapsuleAction.TriggerPkceUpgrade -> {
+                capsuleVisible = false
+                startPkceUpgradeFlow(preferredProvider = null)
+            }
+        }
         return true
     }
 
-    /**
-     * Renders the minimalist translucent capsule bar directly above the chat input box (`height - 29`).
-     */
     fun renderOverlay(
         screenWidth: Int,
         screenHeight: Int,
@@ -152,7 +164,7 @@ object OutboundChatCapsuleController {
         mouseY: Int,
         painter: CapsulePainter,
     ) {
-        val mc = Minecraft.getInstance() ?: return
+        val mc = Minecraft.getInstance()
         val font = mc.font ?: return
 
         val status = translatingStatusText
@@ -172,38 +184,42 @@ object OutboundChatCapsuleController {
 
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
         val currentPolicy = boundary.outboundPolicy
+        val hasTier2 = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null ||
+            ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.OPENROUTER) != null
 
         val promptComp = Component.literal("等等，你需不需要翻译？ ")
-        val options = listOf(
-            OutboundPolicy.ALWAYS to "[1] 这个服都翻译",
-            OutboundPolicy.CONTEXTUAL to "[2] 看情况翻译",
-            OutboundPolicy.NEVER to "[3] 都不翻译",
+        val upgradeLabel = if (hasTier2) "[4] ⚡ 已升舱" else "[4] ⚡ 升舱"
+        val items: List<Pair<CapsuleAction, String>> = listOf(
+            CapsuleAction.SelectPolicy(OutboundPolicy.ALWAYS) to "[1] 这个服都翻译",
+            CapsuleAction.SelectPolicy(OutboundPolicy.CONTEXTUAL) to "[2] 看情况翻译",
+            CapsuleAction.SelectPolicy(OutboundPolicy.NEVER) to "[3] 都不翻译",
+            CapsuleAction.TriggerPkceUpgrade to upgradeLabel,
         )
 
         val paddingX = 6
         var cursorX = leftX + paddingX
         val promptWidth = font.width(promptComp)
-        val boxes = ArrayList<CapsuleHitBox>(3)
+        val boxes = ArrayList<CapsuleHitBox>(items.size)
 
         var totalWidth = paddingX + promptWidth + 4
-        for ((_, label) in options) {
+        for ((_, label) in items) {
             totalWidth += font.width(label) + 12
         }
         val rightX = (leftX + totalWidth + paddingX).coerceAtMost(screenWidth - 4)
 
-        // Capsule backdrop + subtle top accent line
         painter.fillRect(leftX, barTop, rightX, barBottom, 0xD811151C.toInt())
         painter.fillRect(leftX, barTop, rightX, barTop + 1, 0x8838BDF8.toInt())
 
         painter.drawText(font, promptComp, cursorX, barTop + 4, 0xFFE2E8F0.toInt())
         cursorX += promptWidth + 4
 
-        for ((policy, label) in options) {
+        for ((action, label) in items) {
             val pillW = font.width(label) + 8
             val pillX1 = cursorX
             val pillX2 = cursorX + pillW
             val hovered = mouseX in pillX1..pillX2 && mouseY in barTop..barBottom
-            val selected = currentPolicy == policy
+            val selected = (action is CapsuleAction.SelectPolicy && currentPolicy == action.policy) ||
+                (action is CapsuleAction.TriggerPkceUpgrade && hasTier2)
 
             val pillBg = when {
                 hovered -> 0xAA2563EB.toInt()
@@ -218,7 +234,7 @@ object OutboundChatCapsuleController {
 
             painter.fillRect(pillX1, barTop + 2, pillX2, barBottom - 2, pillBg)
             painter.drawText(font, Component.literal(label), pillX1 + 4, barTop + 4, textColor)
-            boxes.add(CapsuleHitBox(policy, label, pillX1, barTop, pillX2, barBottom))
+            boxes.add(CapsuleHitBox(action, label, pillX1, barTop, pillX2, barBottom))
             cursorX = pillX2 + 4
         }
 
@@ -237,7 +253,15 @@ object OutboundChatCapsuleController {
             return false
         }
 
-        // 1. Backtick escape hatch (`message -> strip prefix and send untranslated immediately)
+        // 0. Double-backtick local Zero-GUI micro-commands (``status, ``login, ``logout) — never sent to server!
+        if (trimmed.startsWith("``")) {
+            handleLocalMicroCommand(trimmed.removePrefix("``").trim())
+            inputBox.value = ""
+            closeChatScreen()
+            return true
+        }
+
+        // 1. Single-backtick escape hatch (`message -> strip prefix and send untranslated once)
         when (val escape = DraftEscapeHatch.inspect(rawDraft)) {
             is DraftEscapeHatch.Result.BypassOnce -> {
                 ClientSessionRuntime.profiler.recordPlayerChatInput(escape.strippedMessage)
@@ -256,7 +280,6 @@ object OutboundChatCapsuleController {
         val draftDetection = FastLanguageDetector.detect(trimmed)
         val dominantLang = boundary.dominantLanguage.takeIf { it != Languages.UNKNOWN } ?: Languages.EN
 
-        // If draft is already in the server's dominant language (or pure numbers/slang), send immediately
         if (draftDetection.language == Languages.UNKNOWN ||
             Languages.isSameLanguageFamily(draftDetection.language, dominantLang)
         ) {
@@ -283,6 +306,109 @@ object OutboundChatCapsuleController {
             OutboundPolicy.CONTEXTUAL -> {
                 evaluateContextualAndDispatch(trimmed, draftDetection.language, dominantLang, screen)
                 true
+            }
+        }
+    }
+
+    private fun handleLocalMicroCommand(cmdLine: String) {
+        val parts = cmdLine.lowercase().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val action = parts.firstOrNull() ?: "status"
+        when (action) {
+            "status" -> {
+                val b = ClientSessionRuntime.activeDynamicBoundary()
+                val userLang = ClientSessionRuntime.profiler.preferredLanguage()
+                val td = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null
+                val or = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.OPENROUTER) != null
+                val msg = "[Vibe] 界限=${b.key.id} | 状态=${b.state} | 主导语种=${b.dominantLanguage} | " +
+                    "画像=$userLang | 发言策略=${b.outboundPolicy} | L1=${ClientSessionRuntime.l1Cache.size()} | " +
+                    "Tier2=(TokenDance:$td, OpenRouter:$or)"
+                InboundChatHook.postInternalSystemNotice(Component.literal(msg).withStyle(ChatFormatting.AQUA))
+            }
+            "login", "auth" -> {
+                val target = when (parts.getOrNull(1)) {
+                    "tokendance", "td" -> AuthProviderId.TOKENDANCE
+                    "openrouter", "or" -> AuthProviderId.OPENROUTER
+                    else -> null
+                }
+                startPkceUpgradeFlow(target)
+            }
+            "logout" -> {
+                ClientSessionRuntime.credentialStore.removeCredential(AuthProviderId.TOKENDANCE)
+                ClientSessionRuntime.credentialStore.removeCredential(AuthProviderId.OPENROUTER)
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 已清除本地 PKCE 登录凭证，回退至免登录 Tier 1 翻译源。")
+                        .withStyle(ChatFormatting.GRAY),
+                )
+            }
+            else -> {
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 可用本地微口令：``status（查看界限） | ``login [openrouter|tokendance]（PKCE升舱） | ``logout")
+                        .withStyle(ChatFormatting.GRAY),
+                )
+            }
+        }
+    }
+
+    private fun startPkceUpgradeFlow(preferredProvider: AuthProviderId?) {
+        if (pkceInProgress) {
+            InboundChatHook.postInternalSystemNotice(
+                Component.literal("[Vibe] 正在等待浏览器完成 PKCE 授权（3分钟内有效）...").withStyle(ChatFormatting.YELLOW),
+            )
+            return
+        }
+
+        val chosenConfig = when (preferredProvider) {
+            AuthProviderId.TOKENDANCE -> AuthEndpoints.TOKENDANCE_OAUTH
+            AuthProviderId.OPENROUTER -> AuthEndpoints.OPENROUTER_OAUTH
+            null -> if (AuthEndpoints.TOKENDANCE_OAUTH.isConfigured) {
+                AuthEndpoints.TOKENDANCE_OAUTH
+            } else {
+                AuthEndpoints.OPENROUTER_OAUTH
+            }
+        }
+
+        if (!chosenConfig.isConfigured) {
+            InboundChatHook.postInternalSystemNotice(
+                Component.literal(
+                    "[Vibe] ${chosenConfig.displayName} OAuth client_id 尚未配置，可使用 ``login openrouter 或继续使用内置免登录 Bilibili 引擎。",
+                ).withStyle(ChatFormatting.YELLOW),
+            )
+            return
+        }
+
+        pkceInProgress = true
+        InboundChatHook.postInternalSystemNotice(
+            Component.literal("[Vibe] 正在唤起系统浏览器连接 ${chosenConfig.displayName} (OAuth 2.0 + S256 PKCE)...")
+                .withStyle(ChatFormatting.AQUA),
+        )
+
+        ClientSessionRuntime.scope.launch {
+            try {
+                val outcome = ClientSessionRuntime.pkceAuthenticator.authenticate(chosenConfig) { authUrl ->
+                    LoopbackPkceAuthenticator.openDefaultSystemBrowser(authUrl)
+                }
+                when (outcome) {
+                    is LoopbackPkceAuthenticator.AuthOutcome.Success -> {
+                        InboundChatHook.postInternalSystemNotice(
+                            Component.literal("[Vibe] 已成功连接 ${chosenConfig.displayName} 沉浸式加速引擎！")
+                                .withStyle(ChatFormatting.GREEN),
+                        )
+                    }
+                    is LoopbackPkceAuthenticator.AuthOutcome.EndpointNotConfigured -> {
+                        InboundChatHook.postInternalSystemNotice(
+                            Component.literal("[Vibe] ${outcome.providerName} OAuth 端点尚未在 AuthEndpoints.kt 配置。")
+                                .withStyle(ChatFormatting.YELLOW),
+                        )
+                    }
+                    is LoopbackPkceAuthenticator.AuthOutcome.Failed -> {
+                        InboundChatHook.postInternalSystemNotice(
+                            Component.literal("[Vibe] PKCE 授权未完成：${outcome.reason}（继续使用免登录瀑布流）")
+                                .withStyle(ChatFormatting.GRAY),
+                        )
+                    }
+                }
+            } finally {
+                pkceInProgress = false
             }
         }
     }
@@ -352,18 +478,19 @@ object OutboundChatCapsuleController {
             translatingStatusText = null
             if (!ClientSessionRuntime.epochManager.isCallbackValid(capturedEpoch, boundary.key)) return@launch
 
-            val mc = Minecraft.getInstance() ?: return@launch
+            val mc = Minecraft.getInstance()
             when {
                 decision.action == OutboundAction.AUTO_TRANSLATE || forceAutoWhenAmbiguous -> {
                     mc.execute { closeChatScreen() }
                     translateAndSendAsync(draft, sourceLang, decision.targetLanguage, decision.vibeTone)
                 }
                 decision.action == OutboundAction.SEND_AS_IS -> {
-                    mc.execute { sendPacketOnMainThread(draft, addToHistory = true) }
-                    mc.execute { closeChatScreen() }
+                    mc.execute {
+                        sendPacketOnMainThread(draft, addToHistory = true)
+                        closeChatScreen()
+                    }
                 }
                 else -> {
-                    // 0.25..0.85 ambiguous interval -> keep ChatScreen open and show capsule bar
                     mc.execute {
                         interceptedDraftPendingSend = draft
                         capsuleVisible = true
@@ -405,8 +532,7 @@ object OutboundChatCapsuleController {
             }.getOrDefault(draft)
 
             if (!ClientSessionRuntime.epochManager.isCallbackValid(capturedEpoch, boundary.key)) return@launch
-            val mc = Minecraft.getInstance() ?: return@launch
-            mc.execute {
+            Minecraft.getInstance().execute {
                 sendPacketOnMainThread(finalMessage, addToHistory = true, rawHistoryEntry = draft)
             }
         }
@@ -423,25 +549,24 @@ object OutboundChatCapsuleController {
         addToHistory: Boolean,
         rawHistoryEntry: String = messageToSend,
     ) {
-        val mc = Minecraft.getInstance() ?: return
+        val mc = Minecraft.getInstance()
         if (addToHistory) {
             //? if >=26.2 {
-            mc.gui?.hud?.chat?.addRecentChat(rawHistoryEntry)
+            mc.gui.hud.chat.addRecentChat(rawHistoryEntry)
             //?}
             //? if <26.2 {
-            /*mc.gui?.chat?.addRecentChat(rawHistoryEntry)
+            /*mc.gui.chat.addRecentChat(rawHistoryEntry)
             *///?}
         }
         val clean = messageToSend.trim().take(256)
         if (clean.isEmpty()) return
-        // Security: never allow translated output to execute a slash command
         val safeChat = if (clean.startsWith("/")) " $clean" else clean
         mc.connection?.sendChat(safeChat)
     }
 
     private fun currentActiveScreen(mc: Minecraft): net.minecraft.client.gui.screens.Screen? {
         //? if >=26.2 {
-        return mc.gui?.screen()
+        return mc.gui.screen()
         //?}
         //? if <26.2 {
         /*return mc.screen
@@ -449,10 +574,10 @@ object OutboundChatCapsuleController {
     }
 
     private fun closeChatScreen() {
-        val mc = Minecraft.getInstance() ?: return
+        val mc = Minecraft.getInstance()
         if (currentActiveScreen(mc) is ChatScreen) {
             //? if >=26.2 {
-            mc.gui?.setScreen(null)
+            mc.gui.setScreen(null)
             //?}
             //? if <26.2 {
             /*mc.setScreen(null)

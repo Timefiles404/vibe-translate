@@ -61,6 +61,9 @@ object ClientSessionRuntime {
     @Volatile
     private var bootCompleted = false
 
+    @Volatile
+    private var bootErrorLogged = false
+
     lateinit var configRoot: Path
         private set
     lateinit var credentialStore: CredentialStore
@@ -102,9 +105,22 @@ object ClientSessionRuntime {
         if (bootCompleted) return
         synchronized(this) {
             if (bootCompleted) return
-            val mc = Minecraft.getInstance()
-            val gameDir = mc?.gameDirectory?.toPath() ?: Path.of(".")
-            configRoot = gameDir.resolve("config").resolve(VibeTranslateCore.MOD_ID)
+            try {
+                bootstrapInternal()
+            } catch (t: Throwable) {
+                if (!bootErrorLogged) {
+                    bootErrorLogged = true
+                    VibeTranslateClient.logger.error("[Vibe Translate] Failed to bootstrap ClientSessionRuntime", t)
+                }
+                throw t
+            }
+        }
+    }
+
+    private fun bootstrapInternal() {
+        val mc = Minecraft.getInstance()
+        val gameDir = mc?.gameDirectory?.toPath() ?: Path.of(".")
+        configRoot = gameDir.resolve("config").resolve(VibeTranslateCore.MOD_ID)
 
             credentialStore = CredentialStore(configRoot)
             httpTransport = JdkHttpClientTransport()
@@ -143,9 +159,22 @@ object ClientSessionRuntime {
                         rateLimiter = TokenBucketRateLimiter(capacity = 25.0, refillPerSecond = 6.0),
                     ),
                     ManagedProviderSlot(
-                        provider = BilibiliIndexTranslateProvider(httpTransport),
+                        provider = BilibiliIndexTranslateProvider(
+                            httpTransport = httpTransport,
+                            modelName = BilibiliIndexTranslateProvider.DEFAULT_MODEL_9B,
+                            id = "bilibili_index_9b",
+                        ),
                         circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
-                        rateLimiter = TokenBucketRateLimiter(capacity = 30.0, refillPerSecond = 8.0),
+                        rateLimiter = TokenBucketRateLimiter(capacity = 32.0, refillPerSecond = 8.0),
+                    ),
+                    ManagedProviderSlot(
+                        provider = BilibiliIndexTranslateProvider(
+                            httpTransport = httpTransport,
+                            modelName = BilibiliIndexTranslateProvider.FAST_MODEL_2B,
+                            id = "bilibili_index_2b",
+                        ),
+                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
+                        rateLimiter = TokenBucketRateLimiter(capacity = 40.0, refillPerSecond = 12.0),
                     ),
                     ManagedProviderSlot(
                         provider = MicrosoftEdgeTranslateProvider(httpTransport),
@@ -181,6 +210,14 @@ object ClientSessionRuntime {
                 decisionEngine = decisionEngine,
                 batchScheduler = scheduler,
                 epochManager = epochManager,
+                onBoundaryTransition = { key, newState, dominant ->
+                    VibeTranslateClient.logger.info(
+                        "[Vibe Translate] Boundary {} transitioned PROBING -> {} (dominant={})",
+                        key.id,
+                        newState,
+                        dominant,
+                    )
+                },
             )
 
             val packKey = BoundaryKey.forModpack(collectLoadedModSignatures())
@@ -188,10 +225,10 @@ object ClientSessionRuntime {
 
             bootCompleted = true
             VibeTranslateClient.logger.info(
-                "[Vibe Translate] Session runtime ready (modpack boundary: {})",
+                "[Vibe Translate] Session runtime ready (modpack boundary: {}, configRoot: {})",
                 packKey.id,
+                configRoot.toAbsolutePath(),
             )
-        }
     }
 
     /**
@@ -255,7 +292,9 @@ object ClientSessionRuntime {
     }
 
     fun getOrCreateL2Store(key: BoundaryKey): L2BoundaryStore {
-        ensureBootstrapped()
+        if (!::configRoot.isInitialized) {
+            ensureBootstrapped()
+        }
         return l2Stores.computeIfAbsent(key) { L2BoundaryStore(configRoot, it) }
     }
 

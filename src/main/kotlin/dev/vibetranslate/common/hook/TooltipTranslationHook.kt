@@ -41,6 +41,7 @@ object TooltipTranslationHook {
                     rootNode = astRoot,
                     emptyStyle = net.minecraft.network.chat.Style.EMPTY,
                     mergeStyle = McComponentAstBridge::mergeStyles,
+                    gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                     importance = importance,
                     onAstReady = null, // Tooltips re-query every frame while hovered -> next frame hits L1 in <0.02ms!
                 )

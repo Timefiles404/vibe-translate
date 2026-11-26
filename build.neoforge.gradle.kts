@@ -83,6 +83,11 @@ tasks.withType<JavaCompile>().configureEach {
     options.encoding = "UTF-8"
 }
 
+tasks.named<JavaCompile>("compileJava") {
+    dependsOn("compileKotlin")
+    classpath += files(tasks.named("compileKotlin"))
+}
+
 tasks.processResources {
     val props = mapOf(
         "version" to project.version.toString(),

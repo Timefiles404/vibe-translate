@@ -9,7 +9,22 @@
     "ItemStackMixin",
     "ChatComponentMixin",
     "ChatScreenMixin",
-    "EditBoxImeMixin"
+    "EditBoxImeMixin",
+    "SignTextMixin",
+    "BookViewScreenMixin",
+    "HudOverlayMixin",
+    "BossEventMixin",
+    "ScoreboardObjectiveMixin",
+    "PlayerTeamMixin",
+    "EntityCustomNameMixin",
+    "TextDisplayMixin",
+    "ScreenTitleMixin",
+    "AbstractContainerScreenMixin",
+    "compat.ftbquests.FtbQuestObjectBaseCompatMixin",
+    "compat.ftbquests.FtbQuestCompatMixin",
+    "compat.patchouli.PatchouliBookTextParserCompatMixin",
+    "compat.patchouli.PatchouliBookEntryCompatMixin",
+    "compat.patchouli.PatchouliBookCategoryCompatMixin"
   ],
   "injectors": {
     "defaultRequire": 1

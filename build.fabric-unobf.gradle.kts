@@ -30,6 +30,30 @@ base {
 
 loom {
     noIntermediateMappings()
+    val customRunDir = providers.gradleProperty("vibetranslate.runDir").orNull
+    val quickPlayServer = providers.gradleProperty("vibetranslate.quickPlay").orNull
+    if (customRunDir != null || quickPlayServer != null) {
+        runs {
+            configureEach {
+                if (customRunDir != null) {
+                    runDir(customRunDir)
+                }
+            }
+            if (quickPlayServer != null) {
+                named("client") {
+                    programArgs("--quickPlayMultiplayer", quickPlayServer)
+                    vmArgs(
+                        "-Dvibetranslate.e2e.log=true",
+                        "-Dhttp.proxyHost=127.0.0.1",
+                        "-Dhttp.proxyPort=7890",
+                        "-Dhttps.proxyHost=127.0.0.1",
+                        "-Dhttps.proxyPort=7890",
+                        "-Dhttp.nonProxyHosts=localhost|127.*|[::1]"
+                    )
+                }
+            }
+        }
+    }
 }
 
 repositories {

@@ -1,5 +1,6 @@
 package dev.vibetranslate.common.hook
 
+import dev.vibetranslate.common.VibeTranslateClient
 import dev.vibetranslate.common.bridge.McComponentAstBridge
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
 import dev.vibetranslate.core.model.TextImportance
@@ -35,6 +36,9 @@ object InboundChatHook {
     private val recentMessagesLock = Any()
     private val recentMessages = ArrayDeque<String>(MAX_RECENT_CONTEXT)
     private val internalMessageGuard = ThreadLocal.withInitial { false }
+    private val e2eVerboseLog: Boolean = java.lang.Boolean.getBoolean("vibetranslate.e2e.log")
+    @Volatile
+    private var chatHookErrorLogged = false
 
     fun snapshotRecentChat(): List<String> = synchronized(recentMessagesLock) {
         recentMessages.toList()
@@ -62,7 +66,17 @@ object InboundChatHook {
 
     fun onIncomingChatAdded(chatBridge: ChatComponentBridgeAccess, originalMessage: Component) {
         if (internalMessageGuard.get()) return
+        try {
+            handleIncomingChatInternal(chatBridge, originalMessage)
+        } catch (t: Throwable) {
+            if (!chatHookErrorLogged) {
+                chatHookErrorLogged = true
+                VibeTranslateClient.logger.error("[Vibe Translate] Error in InboundChatHook", t)
+            }
+        }
+    }
 
+    private fun handleIncomingChatInternal(chatBridge: ChatComponentBridgeAccess, originalMessage: Component) {
         val plainString = runCatching { originalMessage.string.trim() }.getOrNull().orEmpty()
         if (plainString.isEmpty()) return
 
@@ -82,6 +96,7 @@ object InboundChatHook {
             rootNode = astRoot,
             emptyStyle = Style.EMPTY,
             mergeStyle = McComponentAstBridge::mergeStyles,
+            gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
             importance = TextImportance.CHAT,
             onAstReady = { translatedAst ->
                 val mc = Minecraft.getInstance() ?: return@resolveAstOrEnqueue
@@ -128,5 +143,11 @@ object InboundChatHook {
         )
         *///?}
         chatBridge.`vibetranslate$rescaleChat`()
+        if (e2eVerboseLog) {
+            VibeTranslateClient.logger.info(
+                "[Vibe Translate E2E] Chat translated in-place -> {}",
+                translatedComponent.string,
+            )
+        }
     }
 }
