@@ -1,0 +1,157 @@
+package dev.vibetranslate.core.vibe
+
+import dev.vibetranslate.core.model.BoundaryArchetype
+import dev.vibetranslate.core.model.Languages
+import dev.vibetranslate.core.model.TermCategory
+import dev.vibetranslate.core.model.VibeTone
+import dev.vibetranslate.core.net.HttpRequestSpec
+import dev.vibetranslate.core.net.HttpResponseData
+import dev.vibetranslate.core.net.HttpTransport
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.runTest
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class System1VibeDecisionTest {
+
+    @Test
+    fun `jev question bank strictly uses ASCII English instructions and criteria`() {
+        val allGroups = listOf(
+            JevQuestionBank.OUTBOUND_QUESTIONS,
+            JevQuestionBank.TERM_CLASSIFICATION_QUESTIONS,
+            JevQuestionBank.BOUNDARY_PROFILING_QUESTIONS,
+            JevQuestionBank.QUALITY_CHECK_QUESTIONS,
+        )
+
+        for (group in allGroups) {
+            for ((name, question) in group) {
+                assertTrue(question.type in setOf("noul", "choice", "score"), "Invalid primitive on $name")
+                assertTrue(question.instructions.isNotBlank(), "Empty instructions on $name")
+                // Instructions & criteria must be pure English (no CJK characters)
+                assertFalse(
+                    question.instructions.any { it.code in 0x4E00..0x9FFF },
+                    "Non-English CJK found in instructions of $name",
+                )
+                question.criteria?.forEach { (k, desc) ->
+                    assertTrue(desc.endsWith('.'), "Criteria '$k' in '$name' should be a complete atomic sentence")
+                    assertFalse(desc.any { it.code in 0x4E00..0x9FFF }, "CJK found in criteria '$k'")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `jev decision engine parses noul, choice, and score responses across all 4 scenarios`() = runTest {
+        var nextBody = ""
+        val mockTransport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequestSpec): HttpResponseData {
+                assertEquals("Bearer test-td-token", request.headers["Authorization"])
+                assertTrue(request.body!!.contains("\"model\":\"bocha-jev-v1\""))
+                return HttpResponseData(statusCode = 200, body = nextBody)
+            }
+        }
+
+        val engine = JevDecisionEngine(
+            httpTransport = mockTransport,
+            bearerTokenProvider = { "test-td-token" },
+        )
+
+        // 1. Outbound fuzzy band (0.25..0.85 -> ASK_USER_CAPSULE)
+        nextBody = """
+            {
+              "model": "bocha-jev-v1",
+              "answers": {
+                "should_translate": { "type": "noul", "noul": 0.58 },
+                "target_lang": { "type": "choice", "choice": "en", "confidence": 0.91 },
+                "vibe_tone": { "type": "choice", "choice": "roleplay_lore", "confidence": 0.84 }
+              }
+            }
+        """.trimIndent()
+        val outbound = engine.evaluateOutbound(
+            OutboundContext(
+                draft = "有人交易附魔书吗",
+                recentChatMessages = listOf("[Knight] Selling enchanted tomes", "[小明] 我也在找"),
+                boundaryDominantLang = Languages.EN,
+                boundaryArchetype = BoundaryArchetype.MAGIC_RPG_LORE,
+                userPrimaryLang = Languages.ZH_CN,
+            ),
+        )
+        assertTrue(outbound.evaluatedByJev)
+        assertEquals(OutboundAction.ASK_USER_CAPSULE, outbound.action)
+        assertEquals(VibeTone.ROLEPLAY_LORE, outbound.vibeTone)
+
+        // 2. Term classification
+        nextBody = """
+            {
+              "model": "bocha-jev-v1",
+              "answers": {
+                "term_category": { "type": "choice", "choice": "proper_noun_keep", "confidence": 0.93 }
+              }
+            }
+        """.trimIndent()
+        val term = engine.classifyTerm(TermContext("Wynncraft", userPrimaryLang = Languages.ZH_CN))
+        assertEquals(TermCategory.PROPER_NOUN_KEEP, term.category)
+
+        // 3. Boundary vibe profiling
+        nextBody = """
+            {
+              "model": "bocha-jev-v1",
+              "answers": {
+                "translation_necessity": { "type": "score", "score": 2.75, "confidence": 0.89 },
+                "boundary_vibe": { "type": "choice", "choice": "tech_modpack", "confidence": 0.94 }
+              }
+            }
+        """.trimIndent()
+        val profile = engine.profileBoundary(
+            BoundarySampleContext(listOf("High Voltage Transformer", "4096 FE/t"), Languages.ZH_CN),
+        )
+        assertEquals(BoundaryArchetype.TECH_MODPACK, profile.archetype)
+        assertEquals(2.75, profile.necessityScore, 1e-4)
+
+        // 4. L2 quality check
+        nextBody = """
+            {
+              "model": "bocha-jev-v1",
+              "answers": {
+                "is_clean_and_faithful": { "type": "noul", "noul": 0.95 }
+              }
+            }
+        """.trimIndent()
+        val qc = engine.inspectQuality(QualityCheckContext("⟦0⟧Ancient Tome", "⟦0⟧远古法典", "en", "zh-CN"))
+        assertTrue(qc.isCleanAndFaithful)
+    }
+
+    @Test
+    fun `adaptive decision engine seamlessly falls back to local heuristics on timeout or missing token`() = runTest {
+        val stallingTransport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequestSpec): HttpResponseData {
+                delay(5_000L)
+                return HttpResponseData(500, "{}")
+            }
+        }
+        val jev = JevDecisionEngine(
+            httpTransport = stallingTransport,
+            bearerTokenProvider = { "valid-token" },
+            requestTimeoutMillis = 100L,
+        )
+        val adaptive = AdaptiveVibeDecisionEngine(
+            jevEngine = jev,
+            hasActiveToken = { true },
+        )
+
+        val res = adaptive.evaluateOutbound(
+            OutboundContext(
+                draft = "有人一起去下界要塞吗",
+                recentChatMessages = listOf("anyone going to nether fortress?", "need blaze rods"),
+                boundaryDominantLang = Languages.EN,
+                boundaryArchetype = BoundaryArchetype.VANILLA_SURVIVAL,
+                userPrimaryLang = Languages.ZH_CN,
+            ),
+        )
+        assertFalse(res.evaluatedByJev)
+        assertEquals(OutboundAction.AUTO_TRANSLATE, res.action)
+        assertEquals(Languages.EN, res.targetLanguage)
+    }
+}

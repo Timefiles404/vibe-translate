@@ -1,0 +1,190 @@
+package dev.vibetranslate.core.vibe
+
+import dev.vibetranslate.core.auth.AuthEndpoints
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+
+@Serializable
+data class JevQuestion(
+    val type: String,
+    val instructions: String,
+    val criteria: Map<String, String>? = null,
+)
+
+@Serializable
+data class JevSystemOneRequest(
+    val model: String = AuthEndpoints.TOKENDANCE_JEV_MODEL,
+    val state: JsonObject,
+    val questions: Map<String, JevQuestion>,
+)
+
+/**
+ * Prebuilt System One (`bocha-jev-v1`) question schemas.
+ *
+ * Prompt Rule (AGENTS.md): `state` carries raw multilingual Minecraft context, while ALL
+ * `instructions` and `criteria` descriptions MUST be written in clear, unambiguous atomic English sentences.
+ */
+object JevQuestionBank {
+
+    val OUTBOUND_QUESTIONS: Map<String, JevQuestion> = linkedMapOf(
+        "should_translate" to JevQuestion(
+            type = "noul",
+            instructions = "Should the player's outgoing chat draft be translated into the server's active conversation language so current participants can understand it?",
+        ),
+        "target_lang" to JevQuestion(
+            type = "choice",
+            instructions = "Which target language should the player's outgoing chat draft be translated into?",
+            criteria = linkedMapOf(
+                "en" to "The active conversation participants are communicating in English.",
+                "zh-CN" to "The active conversation participants are communicating in Simplified Chinese.",
+                "zh-TW" to "The active conversation participants are communicating in Traditional Chinese.",
+                "ja" to "The active conversation participants are communicating in Japanese.",
+                "ko" to "The active conversation participants are communicating in Korean.",
+                "ru" to "The active conversation participants are communicating in Russian.",
+                "es" to "The active conversation participants are communicating in Spanish.",
+                "fr" to "The active conversation participants are communicating in French.",
+                "de" to "The active conversation participants are communicating in German.",
+            ),
+        ),
+        "vibe_tone" to JevQuestion(
+            type = "choice",
+            instructions = "Which conversational tone best matches the current Minecraft chat atmosphere?",
+            criteria = linkedMapOf(
+                "casual_gamer" to "Informal multiplayer gamer slang, concise abbreviations, and natural chat flow.",
+                "roleplay_lore" to "Immersive fantasy or medieval roleplay speech matching an RPG server.",
+                "polite_neutral" to "Clear, polite, and neutral phrasing suitable for general public lobbies.",
+            ),
+        ),
+    )
+
+    val TERM_CLASSIFICATION_QUESTIONS: Map<String, JevQuestion> = linkedMapOf(
+        "term_category" to JevQuestion(
+            type = "choice",
+            instructions = "Classify how this short Minecraft UI or item text should be handled by a localization system.",
+            criteria = linkedMapOf(
+                "natural_sentence" to "A complete phrase, description, dialogue line, or quest sentence that should be translated naturally.",
+                "translatable_game_term" to "A descriptive item, skill, block, or mob name that should be translated as a concise game term.",
+                "proper_noun_keep" to "A unique player nickname, guild tag, server brand name, or coined proper noun that must remain untranslated.",
+                "ui_noise_or_code" to "An internal identifier, formatting artifact, keystroke hint, or corrupted token that must not be translated.",
+            ),
+        ),
+    )
+
+    val BOUNDARY_PROFILING_QUESTIONS: Map<String, JevQuestion> = linkedMapOf(
+        "translation_necessity" to JevQuestion(
+            type = "score",
+            instructions = "Rate how strongly the player needs automatic translation in this Minecraft environment based on the sampled texts and user language profile.",
+            criteria = linkedMapOf(
+                "0" to "No translation is needed because texts already match the player's preferred language.",
+                "1" to "Minimal translation is needed with only occasional foreign proper nouns.",
+                "2" to "Moderate translation is needed for mixed-language UI or multilingual chat.",
+                "3" to "Essential full translation is needed because almost all content is in a foreign language.",
+            ),
+        ),
+        "boundary_vibe" to JevQuestion(
+            type = "choice",
+            instructions = "Which Minecraft gameplay archetype best describes the sampled texts from this environment?",
+            criteria = linkedMapOf(
+                "vanilla_survival" to "Standard survival gameplay, casual player chat, and vanilla item or advancement text.",
+                "tech_modpack" to "Industrial machinery, energy units, fluid logistics, automation, and engineering terminology.",
+                "magic_rpg_lore" to "Fantasy quests, arcane spells, dungeon bosses, NPC dialogues, and narrative lore.",
+                "minigame_lobby" to "Competitive PvP, BedWars, or SkyBlock scoreboards, countdown timers, kits, and lobby announcements.",
+            ),
+        ),
+    )
+
+    val QUALITY_CHECK_QUESTIONS: Map<String, JevQuestion> = linkedMapOf(
+        "is_clean_and_faithful" to JevQuestion(
+            type = "noul",
+            instructions = "Is the translated text faithful to the source meaning, free of hallucinated explanations or repetition loops, and preserving all ⟦index⟧, {slot}, and §Pi§ placeholders?",
+        ),
+    )
+
+    fun buildOutboundRequest(ctx: OutboundContext): JevSystemOneRequest = JevSystemOneRequest(
+        state = buildJsonObject {
+            put("draft", ctx.draft)
+            put("recent_chat", buildJsonArray { ctx.recentChatMessages.takeLast(5).forEach { add(JsonPrimitive(it)) } })
+            put("boundary_dominant_lang", ctx.boundaryDominantLang)
+            put("boundary_vibe", ctx.boundaryArchetype.name.lowercase())
+            put("user_primary_lang", ctx.userPrimaryLang)
+        },
+        questions = OUTBOUND_QUESTIONS,
+    )
+
+    fun buildTermRequest(ctx: TermContext): JevSystemOneRequest = JevSystemOneRequest(
+        state = buildJsonObject {
+            put("term", ctx.term)
+            put("context_hint", ctx.contextHint)
+            put("boundary_vibe", ctx.boundaryArchetype.name.lowercase())
+            put("user_primary_lang", ctx.userPrimaryLang)
+        },
+        questions = TERM_CLASSIFICATION_QUESTIONS,
+    )
+
+    fun buildBoundaryProfileRequest(ctx: BoundarySampleContext): JevSystemOneRequest = JevSystemOneRequest(
+        state = buildJsonObject {
+            put("sampled_texts", buildJsonArray { ctx.sampledTexts.take(30).forEach { add(JsonPrimitive(it)) } })
+            put("user_primary_lang", ctx.userPrimaryLang)
+        },
+        questions = BOUNDARY_PROFILING_QUESTIONS,
+    )
+
+    fun buildQualityRequest(ctx: QualityCheckContext): JevSystemOneRequest = JevSystemOneRequest(
+        state = buildJsonObject {
+            put("source_text", ctx.sourceText)
+            put("translated_text", ctx.translatedText)
+            put("source_lang", ctx.sourceLang)
+            put("target_lang", ctx.targetLang)
+        },
+        questions = QUALITY_CHECK_QUESTIONS,
+    )
+}
+
+/**
+ * Resilient parser for Jev `/v1/systemone` raw JSON answers (`noul`, `choice`, `score`).
+ */
+internal object JevResponseParser {
+    data class ChoiceAnswer(val selected: String, val confidence: Double, val probabilities: Map<String, Double>)
+    data class ScoreAnswer(val score: Double, val confidence: Double)
+
+    fun extractAnswersObject(root: JsonElement): JsonObject {
+        val obj = root.jsonObject
+        return obj["answers"]?.jsonObject ?: error("Missing 'answers' object in Jev response")
+    }
+
+    fun readNoul(answers: JsonObject, key: String): Double {
+        val item = answers[key]?.jsonObject ?: error("Missing noul answer '$key'")
+        val raw = item["noul"]?.jsonPrimitive?.doubleOrNull
+            ?: item["probability"]?.jsonPrimitive?.doubleOrNull
+            ?: error("Missing 'noul' float in answer '$key'")
+        return raw.coerceIn(0.0, 1.0)
+    }
+
+    fun readChoice(answers: JsonObject, key: String): ChoiceAnswer {
+        val item = answers[key]?.jsonObject ?: error("Missing choice answer '$key'")
+        val selected = item["choice"]?.jsonPrimitive?.contentOrNull
+            ?: item["selected"]?.jsonPrimitive?.contentOrNull
+            ?: error("Missing 'choice' key in answer '$key'")
+        val confidence = (item["confidence"]?.jsonPrimitive?.doubleOrNull ?: 0.8).coerceIn(0.0, 1.0)
+        val probsObj = item["probabilities"]?.jsonObject
+        val probs = probsObj?.mapValues { (_, v) -> v.jsonPrimitive.doubleOrNull ?: 0.0 } ?: emptyMap()
+        return ChoiceAnswer(selected, confidence, probs)
+    }
+
+    fun readScore(answers: JsonObject, key: String): ScoreAnswer {
+        val item = answers[key]?.jsonObject ?: error("Missing score answer '$key'")
+        val score = item["score"]?.jsonPrimitive?.doubleOrNull
+            ?: error("Missing 'score' float in answer '$key'")
+        val confidence = (item["confidence"]?.jsonPrimitive?.doubleOrNull ?: 0.8).coerceIn(0.0, 1.0)
+        return ScoreAnswer(score, confidence)
+    }
+}
