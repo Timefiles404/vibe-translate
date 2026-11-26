@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "dev.vibetranslate.mixin",
+  "plugin": "dev.vibetranslate.mixin.VibeTranslateMixinPlugin",
+  "compatibilityLevel": "${mixin_java_level}",
+  "client": [
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
