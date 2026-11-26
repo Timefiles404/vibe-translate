@@ -22,16 +22,16 @@
 
 ## 2. 多版本 × 多加载器工程拓扑
 
-### 2.1 Stonecutter + Modstitch + `:core` 双层解耦架构
+### 2.1 Stonecutter + 官方双加载器插件 + `:core` 解耦架构
 
 为同时横跨 `1.20.1` 至 `26.3` 共 6 个核心版本而不陷入分支复制地狱，工程在物理上切分为两个层级：
 
 1. **纯 Kotlin 内核层（`:core` 子工程）**：
-   * **零 Minecraft 依赖**，仅依赖 JDK 标准库（`java.net.http.HttpClient`、`com.sun.net.httpserver.HttpServer`、`java.nio.file`）、`kotlinx-coroutines-core` 与 `kotlinx-serialization-json`。
+   * **零 Minecraft 依赖**，仅依赖 JDK 标准库（`java.net.http.HttpClient`、`com.sun.net.httpserver.HttpServer`、`java.nio.file`）、`kotlinx-coroutines-core` 与 `kotlinx-serialization-json`（精确对齐 `1.11.0` 运行时 ABI）。
    * 统一使用 `-Xjdk-release=17` 编译为 **Java 17 字节码**，使其单次编译即可直接运行在 `1.20.1`（Java 17）、`1.21.x`（Java 21）与 `26.x`（Java 25）之上，且可在毫秒内独立执行 JUnit 5 全量单测。
-2. **Minecraft 平台适配层（Stonecutter + Modstitch 主工程）**：
-   * 由 **Stonecutter 0.10** 管理各 `{mcVersion}-{loader}` 节点，由 **Modstitch 0.8** 在底层桥接官方 `Fabric Loom`（`26.x` 非重映射 `fabric-loom` / `1.21.x` & `1.20.1` 重映射 `fabric-loom-remap`）与 NeoForge/Forge 官方 `ModDevGradle`。
-   * 运行时 Kotlin 标准库与协程库直接复用加载器生态的 `Fabric Language Kotlin (FLK)` 与 `Kotlin for Forge (KFF)`，最终 Jar 仅内嵌 `:core` 编译产物，保持 KB 级轻量体积。
+2. **Minecraft 平台适配层（Stonecutter 0.10 + 官方一等公民构建脚本）**：
+   * 由 **Stonecutter 0.10** 管理 12 个 `{mcVersion}-{loader}` 节点，按世代直连官方 `Fabric Loom 1.18.4`（`26.x` 非重映射 `fabric-loom` / `1.20.1`–`1.21.11` 重映射 `fabric-loom-remap`）与 `ModDevGradle 2.0.148`（NeoForge + `legacyforge` 47.x）。
+   * 运行时 Kotlin 标准库与协程库直接复用加载器生态的 `Fabric Language Kotlin (FLK)` 与 `Kotlin for Forge (KFF)`，最终 Jar 仅内嵌 `:core` 编译产物，保持 ~560 KB 轻量体积。
 
 ### 2.2 三代 Minecraft 底层演进适配矩阵
 
@@ -169,9 +169,10 @@ $$W(L) = 0.15 \cdot I_{\text{os}}(L) + 0.30 \cdot I_{\text{mc}}(L) + 0.55 \cdot 
 
 Minecraft 的 `Component` 是由 `ComponentContents`（字面量 `PlainTextContents`、翻译键 `TranslatableContents`、按键绑定 `KeybindContents` 等）+ `Style` + `siblings: List<Component>` 组成的有向树。
 
-#### 拆解阶段（Disassembly）
+#### 拆解阶段（Disassembly & Gradient Span Coalescer）
 1. 深度优先遍历目标 `Component` 树，将有效可见节点展平为有序片段序列 `List<AstSegment>`，并记录父子继承后的**完整有效 `Style` 对象引用**至旁路表 `styleTable: List<Style>`。
-2. 对不可翻译原子节点（如 `KeybindContents`、纯 PUA 自定义图标字体节点、空白分隔符）标记为不可变透传槽位；对可翻译文本片段分配递增索引标记 `⟦0⟧`、`⟦1⟧`、`⟦2⟧`：
+2. **逐字符 RGB 彩虹渐变合并（`GradientAdapter`）**：若连续多个短文本叶子节点共享相同的非颜色属性（字体、粗斜体、`HoverEvent`、`ClickEvent`）但具有不同的 RGB 颜色（如将 `"Dragon"` 拆为 6 个渐变字母节点），自动合并为单一语义槽位 `⟦0⟧Dragon` 送翻，并在旁路记录原 RGB 色标列表；译文返回后对中文字符按归一化位置线性插值还原彩虹渐变，同时避免在 CJK 字符间注入多余西文空格。
+3. 对不可翻译原子节点（如 `KeybindContents`、纯 PUA 自定义图标字体节点、空白分隔符）标记为不可变透传槽位；对可翻译文本片段分配递增索引标记 `⟦0⟧`、`⟦1⟧`、`⟦2⟧`：
 
 ```text
 原始 Component 树:

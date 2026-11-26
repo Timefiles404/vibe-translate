@@ -15,9 +15,10 @@
 * **AST 级样式绝对无损**：绝不在底层 `Font.draw` 暴力改字。基于 `Component` 语法树索引拆装，100% 保留渐变 RGB 颜色、自定义资源包图标字体、粗斜体、`HoverEvent` 悬浮框与 `ClickEvent` 点击指令。
 * **整合包「看到哪译到哪」**：按需懒加载拦截缺失汉化回退至 `en_us` 的本地化键，搭配动态数值模板抽离（如 `HP: 1420 / 2000` 只翻一次模板），零启动卡顿。
 * **极简原位微交互**：
-  * **智能出口翻译胶囊**：在外语服首次用母语发消息时，输入框上方轻巧浮现 `[1] 这个服都翻译` · `[2] 看情况翻译` · `[3] 都不翻译`。
-  * **三击空格重调**：聊天框内 450ms 连续敲击 3 次 `Space` 即可随时重选当前服翻译策略（自动回删多余空格）。
-  * **隐形逃生舱**：查看物品 Tooltip 时按住 `Alt` 瞬间透视原文；聊天消息以反引号 `` ` `` 开头单次免翻直发。
+  * **智能出口翻译胶囊**：在外语服首次用母语发消息时，输入框上方轻巧浮现 `[1] 这个服都翻译` · `[2] 看情况翻译` · `[3] 都不翻译` · `[4] ⚡ 升舱`。
+  * **三击空格重调**：聊天框内 450ms 连续敲击 3 次 `Space` 即可随时重选当前服翻译策略（自动回删多余空格，兼容输入法选词保护）。
+  * **隐形逃生舱与微口令**：悬停物品/告示牌/容器/书本时按住 `Alt` 瞬间透视原文；聊天草稿以单反引号 `` ` `` 开头单次免翻直发；双反引号 `` ``status `` / `` ``login `` / `` ``logout `` 纯本地查看界限状态或唤起 PKCE 升舱。
+* **全场景语义覆盖**：入站/出站公屏聊天（支持逐字符 RGB 彩虹渐变合并插值）、物品 Tooltip、告示牌/悬挂告示牌、成书/书与笔、计分板、Boss 血条、Title/Subtitle、动态 ActionBar、容器标题、实体名称、`TextDisplay` 悬浮字，并内置 **FTB Quests** 与 **Patchouli 手册** 零依赖语义兼容。
 * **三层认知架构（System 0 / 1 / 2）**：
   * **System 0（<1ms 本地反射）**：防误翻门卫（指令/坐标/在线玩家 ID 保护）、动态数值槽位抽离、N-gram + Unicode 毫秒级语种识别。
   * **System 1（氛围直觉决策）**：内置离线启发式引擎，并支持一键 PKCE 登录启用 TypeSafe System One 决策模型 **`bocha-jev-v1`**，并行完成双语混聊意图判断、专有名词防误翻与界限风格建档。
@@ -45,8 +46,11 @@ vibe-translate/
 │   └── ARCHITECTURE.md          # 完整架构规格、三层数据流、协议与状态机文档
 ├── AGENTS.md                    # 协作者与 AI Agent 核心铁律与研发约束
 ├── settings.gradle.kts          # Stonecutter 多版本矩阵与 :core 子模块编排
-├── stonecutter.gradle.kts       # 跨版本任务与预处理器常量控制器
-├── build.gradle.kts             # Modstitch 统一多加载器构建脚本
+├── stonecutter.gradle.kts       # 跨版本任务与 chiseledBuild 全矩阵控制器
+├── build.fabric-unobf.gradle.kts # Era A (26.2 / 26.3) 官方去混淆 Fabric 构建脚本
+├── build.fabric-remap.gradle.kts # Era B/C (1.20.1 - 1.21.11) 重映射 Fabric 构建脚本
+├── build.neoforge.gradle.kts    # NeoForge (1.21.1 - 26.3) 构建脚本
+├── build.forge.gradle.kts       # LexForge 47.x (1.20.1) 构建脚本
 ├── core/                        # 纯 Kotlin 内核模块（零 MC 依赖，JUnit 5 全覆盖）
 │   └── src/main/kotlin/dev/vibetranslate/core/
 │       ├── boundary/            # BoundaryKey、PROBING/DORMANT/ACTIVE 状态机、术语库
