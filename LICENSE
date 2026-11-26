@@ -1,0 +1,23 @@
+SPDX-License-Identifier: LGPL-3.0-only
+
+Vibe Translate — Zero-GUI, Vibe-Driven Immersive Translation Mod for Minecraft
+Copyright (C) 2026 Timefiles and Vibe Translate Contributors
+
+This project is licensed under the GNU Lesser General Public License v3.0 only
+(LGPL-3.0-only).
+
+Summary of Terms (Informational):
+- You may use, copy, distribute, and modify this library/mod in both open-source
+  and modpack environments under the terms of LGPL-3.0-only.
+- Modifications to Vibe Translate itself must be released under LGPL-3.0-only
+  (or GPL-3.0-only where permitted by section 2 of LGPLv3) with source code made
+  available to recipients.
+- Distributing Vibe Translate alongside other mods in a Minecraft modpack or
+  dynamically linking against its public interfaces does not require other
+  independent mods in the modpack to adopt LGPL-3.0-only.
+- This software is distributed WITHOUT ANY WARRANTY; without even the implied
+  warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+Full normative license text:
+  https://spdx.org/licenses/LGPL-3.0-only.html
+  https://www.gnu.org/licenses/lgpl-3.0.txt

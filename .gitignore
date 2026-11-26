@@ -1,0 +1,58 @@
+# ==============================================================================
+# Gradle & Build Artifacts
+# ==============================================================================
+.gradle/
+build/
+**/build/
+out/
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
+
+# ==============================================================================
+# Stonecutter, Modstitch & Minecraft Runtime
+# ==============================================================================
+.stonecutter/
+versions/*/build/
+versions/*/run/
+run/
+**/run/
+logs/
+crash-reports/
+usernamecache.json
+usercache.json
+realms_persistence.json
+options.txt
+emi.json
+
+# ==============================================================================
+# IDE & Kotlin Tooling
+# ==============================================================================
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.kotlin/
+.classpath
+.project
+.settings/
+
+# ==============================================================================
+# Security & Local Credentials (NEVER COMMIT SECRETS)
+# ==============================================================================
+local.properties
+*.env
+.env.*
+*credentials*.json
+*secret*.json
+*token*.json
+vibe-translate-auth*
+*.jks
+*.keystore
+
+# ==============================================================================
+# OS Metadata
+# ==============================================================================
+.DS_Store
+Thumbs.db
+desktop.ini

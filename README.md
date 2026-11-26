@@ -1,0 +1,87 @@
+# Vibe Translate
+
+> **零配置 · 无设置界面 · 氛围驱动（Vibe-Driven）· 全场景结构无损** 的开源 Minecraft 客户端沉浸式翻译模组。
+
+[![License: LGPL v3](https://img.shields.io/badge/License-LGPL_v3_only-blue.svg)](./LICENSE)
+![Minecraft](https://img.shields.io/badge/Minecraft-26.3_%7C_26.2_%7C_1.21.11_%7C_1.21.4_%7C_1.21.1_%7C_1.20.1-success)
+![Loaders](https://img.shields.io/badge/Loaders-Fabric_%7C_NeoForge_%7C_Forge-orange)
+
+---
+
+## 核心特性
+
+* **真正的 Zero-GUI（零设置页）**：告别繁琐的 ModMenu / ClothConfig 参数表单与 API Key 粘贴框。装入即用，自动结合系统语言、游戏设置与你的实际打字习惯建立语言画像。
+* **翻译界限自动感知（`TranslationBoundary`）**：按**多人服务器**、**整合包**、**单人地图**自动隔离。进入母语服务器自动休眠（`DORMANT`，零性能开销）；进入外语服或未汉化整合包自动激活（`ACTIVE`），缓存、术语表与聊天策略互不串台。
+* **AST 级样式绝对无损**：绝不在底层 `Font.draw` 暴力改字。基于 `Component` 语法树索引拆装，100% 保留渐变 RGB 颜色、自定义资源包图标字体、粗斜体、`HoverEvent` 悬浮框与 `ClickEvent` 点击指令。
+* **整合包「看到哪译到哪」**：按需懒加载拦截缺失汉化回退至 `en_us` 的本地化键，搭配动态数值模板抽离（如 `HP: 1420 / 2000` 只翻一次模板），零启动卡顿。
+* **极简原位微交互**：
+  * **智能出口翻译胶囊**：在外语服首次用母语发消息时，输入框上方轻巧浮现 `[1] 这个服都翻译` · `[2] 看情况翻译` · `[3] 都不翻译`。
+  * **三击空格重调**：聊天框内 450ms 连续敲击 3 次 `Space` 即可随时重选当前服翻译策略（自动回删多余空格）。
+  * **隐形逃生舱**：查看物品 Tooltip 时按住 `Alt` 瞬间透视原文；聊天消息以反引号 `` ` `` 开头单次免翻直发。
+* **三层认知架构（System 0 / 1 / 2）**：
+  * **System 0（<1ms 本地反射）**：防误翻门卫（指令/坐标/在线玩家 ID 保护）、动态数值槽位抽离、N-gram + Unicode 毫秒级语种识别。
+  * **System 1（氛围直觉决策）**：内置离线启发式引擎，并支持一键 PKCE 登录启用 TypeSafe System One 决策模型 **`bocha-jev-v1`**，并行完成双语混聊意图判断、专有名词防误翻与界限风格建档。
+  * **System 2（高可用多源瀑布流）**：开箱内置 Bilibili `Index-Translate`（含防复读/去标签清洗器）→ Edge → Google → MyMemory 自动熔断降级；支持 OAuth 2.0 + S256 PKCE 本地回环一键升舱 TokenDance / OpenRouter。
+
+---
+
+## 首发支持矩阵
+
+| Minecraft 版本 | 加载器支持 | 运行时 Java | 备注 |
+| :--- | :--- | :--- | :--- |
+| **`26.3` / `26.2`** | Fabric, NeoForge | Java 25 | 原生适配官方去混淆体系与 SDL 输入层 |
+| **`1.21.11` / `1.21.4` / `1.21.1`** | Fabric, NeoForge | Java 21 | 完整兼容 `DataComponents` 与新版 `Component` 事件接口 |
+| **`1.20.1`** | Fabric, Forge (47.x) | Java 17+ | 面向大型经典整合包生态深度优化 |
+
+> **运行时前置**：Fabric 端需安装 [Fabric Language Kotlin](https://modrinth.com/mod/fabric-language-kotlin)；NeoForge / Forge 端需安装 [Kotlin for Forge](https://modrinth.com/mod/kotlin-for-forge)。模组本体零第三方重型依赖打包。
+
+---
+
+## 仓库目录结构
+
+```text
+vibe-translate/
+├── docs/
+│   └── ARCHITECTURE.md          # 完整架构规格、三层数据流、协议与状态机文档
+├── AGENTS.md                    # 协作者与 AI Agent 核心铁律与研发约束
+├── settings.gradle.kts          # Stonecutter 多版本矩阵与 :core 子模块编排
+├── stonecutter.gradle.kts       # 跨版本任务与预处理器常量控制器
+├── build.gradle.kts             # Modstitch 统一多加载器构建脚本
+├── core/                        # 纯 Kotlin 内核模块（零 MC 依赖，JUnit 5 全覆盖）
+│   └── src/main/kotlin/dev/vibetranslate/core/
+│       ├── boundary/            # BoundaryKey、PROBING/DORMANT/ACTIVE 状态机、术语库
+│       ├── vibe/                # 用户画像、本地语种检测、VibeDecisionEngine、Jev 客户端与题库
+│       ├── pipeline/            # AST 标记协议、防误翻 Guard、模板抽离、微批调度、Epoch 防护
+│       ├── provider/            # Bilibili(含清洗器)/Edge/Google/MyMemory/TokenDance/OpenRouter + Waterfall
+│       ├── auth/                # 通用 OAuth 2.0 + S256 PKCE Loopback 本地回环授权器
+│       └── cache/               # L1 内存 LRU + L2 按界限隔离 NIO 快照/WAL 持久化
+└── src/main/kotlin/dev/vibetranslate/
+    ├── common/                  # 跨版本跨加载器 MC 语义桥接层（Stonecutter 条件编译）
+    │   ├── hook/                # ClientLanguage 懒加载、Chat/Tooltip/Sign/Book/HUD 语义拦截
+    │   └── ux/                  # 出口翻译悬浮胶囊条、三击 Space 检测、Alt 透视原文
+    ├── mixin/                   # 最小化语义级 Mixin
+    └── platform/                # Fabric / NeoForge / Forge 平台入口与事件绑定
+```
+
+---
+
+## 开发与构建指南
+
+```bash
+# 仅运行纯 Kotlin 核心模块单元测试（毫秒级启动，无需启动游戏环境）
+./gradlew :core:test
+
+# 构建当前激活的 Stonecutter 目标版本
+./gradlew build
+
+# 全量构建所有支持版本与加载器产物
+./gradlew chiseledBuild
+```
+
+详细架构设计、Jev `bocha-jev-v1` 请求/响应协议、AST 无损拆装算法及 PKCE 授权时序请参阅 **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**。
+
+---
+
+## 开源许可
+
+本项目基于 **[GNU Lesser General Public License v3.0 only (LGPL-3.0-only)](./LICENSE)** 开源发布，允许自由纳入任何开源或闭源第三方 Minecraft 整合包分发。
