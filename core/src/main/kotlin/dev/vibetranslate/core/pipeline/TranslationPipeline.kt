@@ -18,6 +18,7 @@ import dev.vibetranslate.core.vibe.QualityCheckContext
 import dev.vibetranslate.core.vibe.UserLanguageProfiler
 import dev.vibetranslate.core.vibe.VibeDecisionEngine
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -162,6 +163,7 @@ class TranslationCoordinator(
     val decisionEngine: VibeDecisionEngine,
     private val batchScheduler: MicroBatchScheduler,
     val epochManager: SessionEpochManager = SessionEpochManager(),
+    private val onBoundaryTransition: ((BoundaryKey, BoundaryState, String) -> Unit)? = null,
 ) {
     sealed interface SyncResolution<out T> {
         data class Bypassed<T>(val original: T) : SyncResolution<T>
@@ -169,7 +171,7 @@ class TranslationCoordinator(
         data class MissPending<T>(val fallbackOriginal: T) : SyncResolution<T>
     }
 
-    private val inFlightKeys = ConcurrentHashMap.newKeySet<TranslationCacheKey>()
+    private val inFlightWaiters = ConcurrentHashMap<TranslationCacheKey, CopyOnWriteArrayList<(String) -> Unit>>()
 
     fun resolveSyncOrEnqueue(
         boundary: TranslationBoundary,
@@ -188,6 +190,7 @@ class TranslationCoordinator(
         if (boundary.state == BoundaryState.PROBING) {
             val transition = boundary.observeSample(rawText, targetLang)
             if (transition != null) {
+                onBoundaryTransition?.invoke(boundary.key, transition.newState, transition.dominantLanguage)
                 val store = l2StoreProvider(boundary.key)
                 val capturedEpoch = epochManager.currentEpoch()
                 scope.launch {
@@ -250,22 +253,44 @@ class TranslationCoordinator(
             return SyncResolution.Hit(fullyRestored)
         }
 
-        // 7. Non-blocking background enqueue (deduplicated per CacheKey)
+        // 7. Non-blocking background enqueue (deduplicated per CacheKey, fanning out to all callers)
         val capturedEpoch = epochManager.currentEpoch()
-        if (inFlightKeys.add(cacheKey)) {
+        val waiterCallback: ((String) -> Unit)? = if (onTranslatedReady != null) {
+            { translatedTemplate ->
+                if (epochManager.isCallbackValid(capturedEpoch, boundary.key)) {
+                    val withArgs = TemplateNormalizer.restore(translatedTemplate, normalized.arguments)
+                    onTranslatedReady(guard.restorePlayers(withArgs, guardDecision.shieldedPlayers))
+                }
+            }
+        } else {
+            null
+        }
+
+        var isFirstInitiator = false
+        val waiterList = inFlightWaiters.compute(cacheKey) { _, existing ->
+            if (existing == null) {
+                isFirstInitiator = true
+                CopyOnWriteArrayList<((String) -> Unit)>().apply {
+                    if (waiterCallback != null) add(waiterCallback)
+                }
+            } else {
+                if (waiterCallback != null) existing.add(waiterCallback)
+                existing
+            }
+        }!!
+
+        if (isFirstInitiator) {
             scope.launch {
                 try {
                     processMissAsync(
                         boundary = boundary,
                         cacheKey = cacheKey,
-                        normalized = normalized,
-                        shieldedPlayers = guardDecision.shieldedPlayers,
+                        normalizedTemplate = normalized.template,
                         importance = importance,
-                        capturedEpoch = capturedEpoch,
-                        onTranslatedReady = onTranslatedReady,
+                        waiterList = waiterList,
                     )
                 } finally {
-                    inFlightKeys.remove(cacheKey)
+                    inFlightWaiters.remove(cacheKey, waiterList)
                 }
             }
         }
@@ -274,19 +299,20 @@ class TranslationCoordinator(
     }
 
     /**
-     * Lossless Component AST synchronous lookup or async enqueue.
+     * Lossless Component AST synchronous lookup or async enqueue (supports per-character RGB gradient coalescing).
      */
     fun <S> resolveAstOrEnqueue(
         boundary: TranslationBoundary,
         rootNode: ComponentAstProjector.AstNode<S>,
         emptyStyle: S,
         mergeStyle: (S, S) -> S,
+        gradientAdapter: ComponentAstProjector.GradientAdapter<S>? = null,
         importance: TextImportance = TextImportance.STANDARD_UI,
         onAstReady: ((ComponentAstProjector.AstNode<S>) -> Unit)? = null,
     ): SyncResolution<ComponentAstProjector.AstNode<S>> {
         if (boundary.isDormant) return SyncResolution.Bypassed(rootNode)
 
-        val projected = ComponentAstProjector.project(rootNode, emptyStyle, mergeStyle)
+        val projected = ComponentAstProjector.project(rootNode, emptyStyle, mergeStyle, gradientAdapter)
         if (!projected.hasTranslatableSlots) {
             return SyncResolution.Bypassed(rootNode)
         }
@@ -298,7 +324,7 @@ class TranslationCoordinator(
                 importance = importance,
                 onTranslatedReady = if (onAstReady != null) {
                     { translatedEncoded ->
-                        onAstReady(ComponentAstProjector.reassemble(projected, translatedEncoded))
+                        onAstReady(ComponentAstProjector.reassemble(projected, translatedEncoded, gradientAdapter))
                     }
                 } else {
                     null
@@ -308,7 +334,7 @@ class TranslationCoordinator(
             is SyncResolution.Bypassed -> SyncResolution.Bypassed(rootNode)
             is SyncResolution.MissPending -> SyncResolution.MissPending(rootNode)
             is SyncResolution.Hit -> SyncResolution.Hit(
-                ComponentAstProjector.reassemble(projected, textRes.translated),
+                ComponentAstProjector.reassemble(projected, textRes.translated, gradientAdapter),
             )
         }
     }
@@ -316,11 +342,9 @@ class TranslationCoordinator(
     private suspend fun processMissAsync(
         boundary: TranslationBoundary,
         cacheKey: TranslationCacheKey,
-        normalized: TemplateNormalizer.NormalizedTemplate,
-        shieldedPlayers: List<String>,
+        normalizedTemplate: String,
         importance: TextImportance,
-        capturedEpoch: Long,
-        onTranslatedReady: ((String) -> Unit)?,
+        waiterList: CopyOnWriteArrayList<(String) -> Unit>,
     ) {
         val l2Store = l2StoreProvider(boundary.key)
 
@@ -328,20 +352,19 @@ class TranslationCoordinator(
         val fromL2 = l2Store.get(cacheKey.sourceLang, cacheKey.targetLang, cacheKey.normalizedTemplate)
         if (fromL2 != null) {
             l1Cache.put(cacheKey, fromL2)
-            if (onTranslatedReady != null && epochManager.isCallbackValid(capturedEpoch, boundary.key)) {
-                val withArgs = TemplateNormalizer.restore(fromL2, normalized.arguments)
-                onTranslatedReady(guard.restorePlayers(withArgs, shieldedPlayers))
+            for (cb in waiterList) {
+                runCatching { cb(fromL2) }
             }
             return
         }
 
-        val glossaryHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalized.template))
+        val glossaryHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalizedTemplate))
         val translatedTemplate = runCatching {
             batchScheduler.enqueue(
                 boundaryKey = boundary.key,
                 sourceLang = cacheKey.sourceLang,
                 targetLang = cacheKey.targetLang,
-                normalizedTemplate = normalized.template,
+                normalizedTemplate = normalizedTemplate,
                 archetype = boundary.archetype,
                 vibeTone = VibeTone.CASUAL_GAMER,
                 glossaryHints = glossaryHints,
@@ -352,7 +375,7 @@ class TranslationCoordinator(
         val allowPersistL2 = if (importance == TextImportance.HIGH_VALUE_LORE) {
             val qc = decisionEngine.inspectQuality(
                 QualityCheckContext(
-                    sourceText = normalized.template,
+                    sourceText = normalizedTemplate,
                     translatedText = translatedTemplate,
                     sourceLang = cacheKey.sourceLang,
                     targetLang = cacheKey.targetLang,
@@ -370,9 +393,8 @@ class TranslationCoordinator(
             l2Store.put(cacheKey.sourceLang, cacheKey.targetLang, cacheKey.normalizedTemplate, translatedTemplate)
         }
 
-        if (onTranslatedReady != null && epochManager.isCallbackValid(capturedEpoch, boundary.key)) {
-            val withArgs = TemplateNormalizer.restore(translatedTemplate, normalized.arguments)
-            onTranslatedReady(guard.restorePlayers(withArgs, shieldedPlayers))
+        for (cb in waiterList) {
+            runCatching { cb(translatedTemplate) }
         }
     }
 }

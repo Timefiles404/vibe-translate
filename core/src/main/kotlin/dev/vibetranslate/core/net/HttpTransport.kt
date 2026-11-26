@@ -1,14 +1,18 @@
 package dev.vibetranslate.core.net
 
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.ProxySelector
+import java.net.SocketAddress
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 data class HttpRequestSpec(
     val method: String,
@@ -26,18 +30,113 @@ data class HttpResponseData(
     val isSuccess: Boolean get() = statusCode in 200..299
 }
 
-/**
- * Minimal coroutine HTTP abstraction backed by JDK HttpClient (no Ktor/OkHttp dependencies).
- */
 interface HttpTransport {
     suspend fun execute(request: HttpRequestSpec): HttpResponseData
+}
+
+/**
+ * Smart ProxySelector tailored for Minecraft players:
+ * 1. Always connects DIRECT to loopback (`127.0.0.1`, `localhost`, `[::1]`) so local PKCE callbacks never touch proxies.
+ * 2. Respects explicit JVM `-Dhttps.proxyHost` / `HTTPS_PROXY` env vars, and on Windows automatically detects
+ *    active system proxy (`HKCU\...\Internet Settings`, e.g. Clash/Mihomo `127.0.0.1:7890`, including Fake-IP setups)
+ *    with automatic `DIRECT` fallback when no system proxy is enabled.
+ */
+class SmartProxySelector(
+    private val delegate: ProxySelector? = ProxySelector.getDefault(),
+) : ProxySelector() {
+
+    private val loopbackHosts = setOf(
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+    )
+
+    @Volatile
+    private var cachedSystemProxy: Proxy? = null
+
+    @Volatile
+    private var lastProbeMs: Long = 0L
+
+    override fun select(uri: URI?): List<Proxy> {
+        if (uri == null) return listOf(Proxy.NO_PROXY)
+        val host = uri.host?.lowercase().orEmpty()
+        if (host.isEmpty() || host in loopbackHosts) {
+            return listOf(Proxy.NO_PROXY)
+        }
+
+        // 1. Check standard JVM ProxySelector first
+        val fromJvm = runCatching { delegate?.select(uri) }.getOrNull()
+            ?.filter { it.type() != Proxy.Type.DIRECT }
+            .orEmpty()
+        if (fromJvm.isNotEmpty()) return fromJvm
+
+        // 2. Check environment variables / Windows Registry Internet Settings
+        val detected = detectLocalSystemProxy()
+        return if (detected != null) listOf(detected, Proxy.NO_PROXY) else listOf(Proxy.NO_PROXY)
+    }
+
+    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
+        delegate?.connectFailed(uri, sa, ioe)
+    }
+
+    private fun detectLocalSystemProxy(): Proxy? {
+        val now = System.currentTimeMillis()
+        if (now - lastProbeMs < 30_000L) return cachedSystemProxy
+        lastProbeMs = now
+
+        val envProxy = System.getenv("HTTPS_PROXY")
+            ?: System.getenv("https_proxy")
+            ?: System.getenv("HTTP_PROXY")
+            ?: System.getenv("http_proxy")
+        parseHostPort(envProxy)?.let {
+            cachedSystemProxy = it
+            return it
+        }
+
+        if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+            val winProxy = readWindowsRegistryProxy()
+            cachedSystemProxy = winProxy
+            return winProxy
+        }
+        return null
+    }
+
+    private fun readWindowsRegistryProxy(): Proxy? {
+        return runCatching {
+            val proc = ProcessBuilder(
+                "reg",
+                "query",
+                """HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings""",
+            ).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            proc.waitFor()
+            val enabled = Regex("""ProxyEnable\s+REG_DWORD\s+0x1""", RegexOption.IGNORE_CASE).containsMatchIn(out)
+            if (!enabled) return null
+            val serverMatch = Regex("""ProxyServer\s+REG_SZ\s+(\S+)""", RegexOption.IGNORE_CASE).find(out)
+                ?: return null
+            parseHostPort(serverMatch.groupValues[1])
+        }.getOrNull()
+    }
+
+    private fun parseHostPort(raw: String?): Proxy? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.trim()
+            .substringAfter("http://")
+            .substringAfter("https://")
+            .substringBefore('/')
+        val idx = cleaned.lastIndexOf(':')
+        if (idx <= 0) return null
+        val host = cleaned.substring(0, idx)
+        val port = cleaned.substring(idx + 1).toIntOrNull() ?: return null
+        return Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port))
+    }
 }
 
 class JdkHttpClientTransport(
     private val client: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(5))
         .followRedirects(HttpClient.Redirect.NORMAL)
-        .proxy(ProxySelector.getDefault())
+        .proxy(SmartProxySelector())
         .build(),
 ) : HttpTransport {
 

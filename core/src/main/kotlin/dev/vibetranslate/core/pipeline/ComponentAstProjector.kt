@@ -1,13 +1,23 @@
 package dev.vibetranslate.core.pipeline
 
+import kotlin.math.roundToInt
+
 /**
- * System 0 Lossless Component AST Projection Protocol (generic over platform Style type S).
+ * System 0 Lossless Component AST Projection Protocol (generic over platform Style type S),
+ * upgraded with **GradientSpanCoalescer** for per-character RGB rainbow/gradient text!
  *
- * Flattens a rich Component tree into indexed text markers (e.g. "⟦0⟧Slayer Sword ⟦1⟧+15 DMG")
- * while holding exact references to original Style objects in a sideband table, preserving
- * RGB/Legacy colors, custom fonts, bold/italic, HoverEvent, ClickEvent, and non-translatable icon atoms.
+ * When a server or modpack splits a word like "Slayer" into 6 per-letter RGB nodes sharing
+ * identical non-color style attributes (font, bold, HoverEvent, ClickEvent), [GradientAdapter]
+ * merges them into a single semantic slot (`⟦0⟧Slayer`) for accurate translation, and smoothly
+ * interpolates the original RGB color stops across the translated characters (`屠戮之剑`).
  */
 object ComponentAstProjector {
+
+    interface GradientAdapter<S> {
+        fun extractRgb(style: S): Int?
+        fun nonColorIdentity(style: S): Any
+        fun withRgb(baseStyle: S, rgb24: Int): S
+    }
 
     sealed interface NodeContent {
         data class Text(val value: String) : NodeContent
@@ -25,6 +35,7 @@ object ComponentAstProjector {
             val slotIndex: Int,
             val originalText: String,
             val effectiveStyle: S,
+            val gradientRgbStops: List<Int>? = null,
         ) : FlatPiece<S>
 
         data class FixedPiece<S>(
@@ -38,10 +49,16 @@ object ComponentAstProjector {
         val encodedText: String,
         val pieces: List<FlatPiece<S>>,
         val styleTable: List<S>,
+        val gradientTable: Map<Int, List<Int>>,
         val rootStyle: S,
     ) {
         val hasTranslatableSlots: Boolean get() = styleTable.isNotEmpty()
     }
+
+    private data class RawLeaf<S>(
+        val content: NodeContent,
+        val effectiveStyle: S,
+    )
 
     private val MARKER_REGEX = Regex("""⟦(\d+)⟧""")
 
@@ -49,25 +66,23 @@ object ComponentAstProjector {
         root: AstNode<S>,
         emptyStyle: S,
         mergeStyle: (parent: S, child: S) -> S,
+    ): ProjectedAst<S> = project(root, emptyStyle, mergeStyle, null)
+
+    fun <S> project(
+        root: AstNode<S>,
+        emptyStyle: S,
+        mergeStyle: (parent: S, child: S) -> S,
+        gradientAdapter: GradientAdapter<S>?,
     ): ProjectedAst<S> {
-        val pieces = mutableListOf<FlatPiece<S>>()
-        val styleTable = mutableListOf<S>()
+        val rawLeaves = ArrayList<RawLeaf<S>>()
 
         fun traverse(node: AstNode<S>, inheritedStyle: S) {
             val effective = mergeStyle(inheritedStyle, node.style)
             when (val c = node.content) {
-                is NodeContent.ImmutableAtom -> {
-                    pieces.add(FlatPiece.FixedPiece(c, effective))
-                }
+                is NodeContent.ImmutableAtom -> rawLeaves.add(RawLeaf(c, effective))
                 is NodeContent.Text -> {
                     if (c.value.isNotEmpty()) {
-                        if (isTranslatableChunk(c.value)) {
-                            val idx = styleTable.size
-                            styleTable.add(effective)
-                            pieces.add(FlatPiece.TranslatableSlot(idx, c.value, effective))
-                        } else {
-                            pieces.add(FlatPiece.FixedPiece(c, effective))
-                        }
+                        rawLeaves.add(RawLeaf(c, effective))
                     }
                 }
             }
@@ -77,6 +92,61 @@ object ComponentAstProjector {
         }
 
         traverse(root, emptyStyle)
+
+        val pieces = ArrayList<FlatPiece<S>>()
+        val styleTable = ArrayList<S>()
+        val gradientTable = HashMap<Int, List<Int>>()
+
+        var i = 0
+        while (i < rawLeaves.size) {
+            val current = rawLeaves[i]
+            val currentText = (current.content as? NodeContent.Text)?.value
+
+            // Attempt per-character / short-fragment RGB gradient coalescing if adapter is provided
+            if (gradientAdapter != null && currentText != null && currentText.length <= 3) {
+                val firstRgb = gradientAdapter.extractRgb(current.effectiveStyle)
+                if (firstRgb != null) {
+                    val baseId = gradientAdapter.nonColorIdentity(current.effectiveStyle)
+                    var j = i + 1
+                    val mergedBuilder = StringBuilder(currentText)
+                    val rgbStops = ArrayList<Int>()
+                    repeat(currentText.length.coerceAtLeast(1)) { rgbStops.add(firstRgb) }
+
+                    while (j < rawLeaves.size) {
+                        val nextLeaf = rawLeaves[j]
+                        val nextText = (nextLeaf.content as? NodeContent.Text)?.value ?: break
+                        if (nextText.length > 3) break
+                        val nextRgb = gradientAdapter.extractRgb(nextLeaf.effectiveStyle) ?: break
+                        if (gradientAdapter.nonColorIdentity(nextLeaf.effectiveStyle) != baseId) break
+
+                        mergedBuilder.append(nextText)
+                        repeat(nextText.length.coerceAtLeast(1)) { rgbStops.add(nextRgb) }
+                        j++
+                    }
+
+                    val mergedString = mergedBuilder.toString()
+                    val distinctColors = rgbStops.distinct().size
+                    if (j - i >= 3 && distinctColors >= 2 && isTranslatableChunk(mergedString)) {
+                        val slotIdx = styleTable.size
+                        styleTable.add(current.effectiveStyle)
+                        gradientTable[slotIdx] = rgbStops
+                        pieces.add(FlatPiece.TranslatableSlot(slotIdx, mergedString, current.effectiveStyle, rgbStops))
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // Standard leaf classification
+            if (currentText != null && isTranslatableChunk(currentText)) {
+                val slotIdx = styleTable.size
+                styleTable.add(current.effectiveStyle)
+                pieces.add(FlatPiece.TranslatableSlot(slotIdx, currentText, current.effectiveStyle))
+            } else {
+                pieces.add(FlatPiece.FixedPiece(current.content, current.effectiveStyle))
+            }
+            i++
+        }
 
         val encoded = buildString {
             for (piece in pieces) {
@@ -91,29 +161,27 @@ object ComponentAstProjector {
             encodedText = encoded,
             pieces = pieces,
             styleTable = styleTable,
+            gradientTable = gradientTable,
             rootStyle = emptyStyle,
         )
     }
 
-    /**
-     * Reassembles a rich AST node tree from the translated indexed string while preserving
-     * original Style object references, supporting reordered slots and graceful fallback.
-     */
     fun <S> reassemble(
         projected: ProjectedAst<S>,
         translatedEncoded: String,
+        gradientAdapter: GradientAdapter<S>? = null,
     ): AstNode<S> {
         if (!projected.hasTranslatableSlots) return projected.originalRoot
         if (translatedEncoded.isBlank()) return projected.originalRoot
 
         val matches = MARKER_REGEX.findAll(translatedEncoded).toList()
 
-        // Single-slot graceful fallback if the translation model stripped ⟦0⟧
         if (matches.isEmpty()) {
             if (projected.styleTable.size == 1) {
                 return buildFromSlotTexts(
                     projected = projected,
                     orderedTranslatedSlots = listOf(0 to translatedEncoded),
+                    gradientAdapter = gradientAdapter,
                 )
             }
             return projected.originalRoot
@@ -122,31 +190,40 @@ object ComponentAstProjector {
         val parsedSlots = mutableListOf<Pair<Int, String>>()
         val leadingPrefix = translatedEncoded.substring(0, matches.first().range.first)
 
-        for (i in matches.indices) {
-            val current = matches[i]
+        for (idx in matches.indices) {
+            val current = matches[idx]
             val slotIndex = current.groupValues[1].toIntOrNull() ?: return projected.originalRoot
             if (slotIndex !in projected.styleTable.indices) {
                 return projected.originalRoot
             }
             val chunkStart = current.range.last + 1
-            val chunkEnd = if (i + 1 < matches.size) matches[i + 1].range.first else translatedEncoded.length
+            val chunkEnd = if (idx + 1 < matches.size) matches[idx + 1].range.first else translatedEncoded.length
             val rawChunk = translatedEncoded.substring(chunkStart, chunkEnd)
-            val finalChunk = if (i == 0 && leadingPrefix.isNotEmpty()) leadingPrefix + rawChunk else rawChunk
+            val finalChunk = if (idx == 0 && leadingPrefix.isNotEmpty()) leadingPrefix + rawChunk else rawChunk
             parsedSlots.add(slotIndex to finalChunk)
         }
 
-        return buildFromSlotTexts(projected, parsedSlots)
+        return buildFromSlotTexts(projected, parsedSlots, gradientAdapter)
     }
 
     private fun <S> buildFromSlotTexts(
         projected: ProjectedAst<S>,
         orderedTranslatedSlots: List<Pair<Int, String>>,
+        gradientAdapter: GradientAdapter<S>?,
     ): AstNode<S> {
-        // Check whether slot order stayed monotonic (0, 1, 2...) or was reordered by grammar (e.g. 1, 0)
         val isNaturalOrder = orderedTranslatedSlots.map { it.first } == projected.styleTable.indices.toList()
         val slotMap = orderedTranslatedSlots.toMap()
-
         val assembledChildren = mutableListOf<AstNode<S>>()
+
+        fun emitSlotNodes(slotIdx: Int, text: String, baseStyle: S) {
+            val stops = projected.gradientTable[slotIdx]
+            if (gradientAdapter != null && stops != null && stops.size >= 2 && text.isNotEmpty()) {
+                appendInterpolatedGradientNodes(assembledChildren, text, baseStyle, stops, gradientAdapter)
+            } else {
+                assembledChildren.add(AstNode(NodeContent.Text(text), baseStyle))
+            }
+        }
+
         if (isNaturalOrder) {
             for (piece in projected.pieces) {
                 when (piece) {
@@ -156,36 +233,27 @@ object ComponentAstProjector {
                     is FlatPiece.TranslatableSlot -> {
                         val text = slotMap[piece.slotIndex] ?: piece.originalText
                         val adjustedText = preserveBoundarySpacing(piece.originalText, text)
-                        assembledChildren.add(AstNode(NodeContent.Text(adjustedText), piece.effectiveStyle))
+                        emitSlotNodes(piece.slotIndex, adjustedText, piece.effectiveStyle)
                     }
                 }
             }
         } else {
-            // Preserve leading/interstitial fixed pieces before their original anchor where possible,
-            // then emit reordered translatable slots with their exact original Style references.
             val emittedSlots = mutableSetOf<Int>()
             for (piece in projected.pieces) {
                 if (piece is FlatPiece.FixedPiece) {
                     assembledChildren.add(AstNode(piece.content, piece.effectiveStyle))
                 } else if (piece is FlatPiece.TranslatableSlot && !emittedSlots.contains(piece.slotIndex)) {
-                    // Emit the reordered sequence at the position of the first translatable slot
                     if (emittedSlots.isEmpty()) {
                         for ((slotIdx, text) in orderedTranslatedSlots) {
                             emittedSlots.add(slotIdx)
-                            assembledChildren.add(
-                                AstNode(
-                                    content = NodeContent.Text(text),
-                                    style = projected.styleTable[slotIdx],
-                                ),
-                            )
+                            emitSlotNodes(slotIdx, text, projected.styleTable[slotIdx])
                         }
                     }
                 }
             }
-            // Fallback for any slot omitted by the translator
             for (piece in projected.pieces) {
                 if (piece is FlatPiece.TranslatableSlot && piece.slotIndex !in emittedSlots) {
-                    assembledChildren.add(AstNode(NodeContent.Text(piece.originalText), piece.effectiveStyle))
+                    emitSlotNodes(piece.slotIndex, piece.originalText, piece.effectiveStyle)
                 }
             }
         }
@@ -197,15 +265,55 @@ object ComponentAstProjector {
         )
     }
 
+    private fun <S> appendInterpolatedGradientNodes(
+        out: MutableList<AstNode<S>>,
+        text: String,
+        baseStyle: S,
+        stops: List<Int>,
+        adapter: GradientAdapter<S>,
+    ) {
+        val codePoints = text.codePoints().toArray()
+        if (codePoints.isEmpty()) return
+        val total = codePoints.size
+        for (idx in codePoints.indices) {
+            val chStr = String(Character.toChars(codePoints[idx]))
+            val t = if (total <= 1) 0.0 else idx.toDouble() / (total - 1).toDouble()
+            val rgb = interpolateStops(stops, t)
+            out.add(AstNode(NodeContent.Text(chStr), adapter.withRgb(baseStyle, rgb)))
+        }
+    }
+
+    internal fun interpolateStops(stops: List<Int>, t: Double): Int {
+        val clamped = t.coerceIn(0.0, 1.0)
+        val scaled = clamped * (stops.size - 1)
+        val lo = scaled.toInt().coerceIn(0, stops.lastIndex)
+        val hi = (lo + 1).coerceAtMost(stops.lastIndex)
+        val frac = scaled - lo
+        if (lo == hi || frac <= 1e-6) return stops[lo]
+
+        val c1 = stops[lo]
+        val c2 = stops[hi]
+        val r = (((c1 shr 16) and 0xFF) * (1.0 - frac) + ((c2 shr 16) and 0xFF) * frac).roundToInt().coerceIn(0, 255)
+        val g = (((c1 shr 8) and 0xFF) * (1.0 - frac) + ((c2 shr 8) and 0xFF) * frac).roundToInt().coerceIn(0, 255)
+        val b = ((c1 and 0xFF) * (1.0 - frac) + (c2 and 0xFF) * frac).roundToInt().coerceIn(0, 255)
+        return (r shl 16) or (g shl 8) or b
+    }
+
     private fun preserveBoundarySpacing(original: String, translated: String): String {
+        if (translated.isEmpty()) return translated
         var out = translated
-        if (original.startsWith(' ') && !out.startsWith(' ')) {
+        if (original.startsWith(' ') && !out.startsWith(' ') && !isCjkOrKana(out.first())) {
             out = " $out"
         }
-        if (original.endsWith(' ') && !out.endsWith(' ')) {
+        if (original.endsWith(' ') && !out.endsWith(' ') && !isCjkOrKana(out.last())) {
             out = "$out "
         }
         return out
+    }
+
+    private fun isCjkOrKana(ch: Char): Boolean {
+        val code = ch.code
+        return code in 0x3040..0x30FF || code in 0x3400..0x4DBF || code in 0x4E00..0x9FFF
     }
 
     private fun isTranslatableChunk(text: String): Boolean {

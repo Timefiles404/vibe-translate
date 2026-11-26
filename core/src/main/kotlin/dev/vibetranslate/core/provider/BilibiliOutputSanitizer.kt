@@ -30,7 +30,7 @@ object BilibiliOutputSanitizer {
     // Detects any 2..20 char sequence repeating consecutively >= 4 times (e.g. "伤害伤害伤害伤害" or "abcabcabcabc")
     private val repetitionLoopRegex = Regex("""(.{2,20})\1{3,}""")
     private val singleCharFloodRegex = Regex("""([^\s])\1{9,}""")
-    private val criticalPlaceholderRegex = Regex("""\{\d+\}|§P\d+§""")
+    private val criticalPlaceholderRegex = Regex("""\{\d+\}|§[PM]\d+§""")
     private val astMarkerRegex = Regex("""⟦\d+⟧""")
 
     fun sanitize(sourceText: String, rawModelOutput: String): SanitizeResult {

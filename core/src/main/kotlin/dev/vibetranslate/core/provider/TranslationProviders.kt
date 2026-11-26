@@ -10,8 +10,13 @@ import dev.vibetranslate.core.net.HttpRequestSpec
 import dev.vibetranslate.core.net.HttpTransport
 import java.net.URLEncoder
 import java.util.Base64
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -43,24 +48,35 @@ interface TranslationProvider {
 }
 
 /**
- * Tier 1 Priority 1: Bilibili `Index-Translate` OpenAI-compatible keyless endpoint with mandatory output sanitizer.
+ * Tier 1 Priority 1: Bilibili `Index-Translate` (`Index-Translate-9B` / `Index-Translate-2B`)
+ * OpenAI-compatible keyless endpoint with bounded concurrency and mandatory [BilibiliOutputSanitizer].
  */
 class BilibiliIndexTranslateProvider(
     private val httpTransport: HttpTransport,
     private val baseUrl: String = "https://index-translate.bilibili.com/v1",
-    private val modelName: String = "Index-Translate",
+    private val modelName: String = DEFAULT_MODEL_9B,
+    override val id: String = "bilibili_index_translate",
+    maxConcurrentRequests: Int = 4,
 ) : TranslationProvider {
 
-    override val id: String = "bilibili_index_translate"
+    companion object {
+        const val DEFAULT_MODEL_9B = "Index-Translate-9B"
+        const val FAST_MODEL_2B = "Index-Translate-2B"
+    }
+
     override val tier: Int = 1
-
     private val json = Json { ignoreUnknownKeys = true }
+    private val concurrencyGate = Semaphore(maxConcurrentRequests.coerceIn(1, 8))
 
-    override suspend fun translateBatch(request: ProviderBatchRequest): List<String> {
-        if (request.texts.isEmpty()) return emptyList()
-        return request.texts.map { singleText ->
-            translateSingleChecked(singleText, request.sourceLang, request.targetLang)
-        }
+    override suspend fun translateBatch(request: ProviderBatchRequest): List<String> = coroutineScope {
+        if (request.texts.isEmpty()) return@coroutineScope emptyList()
+        request.texts.map { singleText ->
+            async {
+                concurrencyGate.withPermit {
+                    translateSingleChecked(singleText, request.sourceLang, request.targetLang)
+                }
+            }
+        }.awaitAll()
     }
 
     private suspend fun translateSingleChecked(
@@ -68,12 +84,15 @@ class BilibiliIndexTranslateProvider(
         sourceLang: String,
         targetLang: String,
     ): String {
+        val srcName = humanReadableLanguageName(sourceLang, defaultName = "the source language")
+        val tgtName = humanReadableLanguageName(targetLang, defaultName = "Simplified Chinese")
+
         val systemPrompt = buildString {
             append("Translate the following Minecraft text from ")
-            append(sourceLang.ifBlank { "auto" })
+            append(srcName)
             append(" into ")
-            append(targetLang)
-            append(". Preserve every ⟦0⟧, {0}, and §P0§ placeholder exactly as written. Output ONLY the translated text.")
+            append(tgtName)
+            append(". Preserve every ⟦0⟧, ⟦1⟧, {0}, and §P0§ placeholder verbatim. Output ONLY the translated text.")
         }
 
         val payload = buildJsonObject {
@@ -94,11 +113,11 @@ class BilibiliIndexTranslateProvider(
                 url = "${baseUrl.trimEnd('/')}/chat/completions",
                 headers = mapOf("Content-Type" to "application/json", "Accept" to "application/json"),
                 body = payload,
-                timeoutMillis = 7_500L,
+                timeoutMillis = 8_000L,
             ),
         )
         if (!response.isSuccess) {
-            throw ProviderException("Bilibili Index-Translate HTTP ${response.statusCode}")
+            throw ProviderException("Bilibili $modelName HTTP ${response.statusCode}")
         }
 
         val rawContent = extractOpenAiMessageContent(json, response.body)
@@ -150,6 +169,7 @@ class MicrosoftEdgeTranslateProvider(
                     "Authorization" to "Bearer $token",
                     "Content-Type" to "application/json",
                     "Accept" to "application/json",
+                    "User-Agent" to EDGE_USER_AGENT,
                 ),
                 body = bodyJson,
                 timeoutMillis = 6_500L,
@@ -167,12 +187,11 @@ class MicrosoftEdgeTranslateProvider(
         }
 
         return rootArray.mapIndexed { idx, item ->
-            val translated = item.jsonObject["translations"]
+            item.jsonObject["translations"]
                 ?.jsonArray?.firstOrNull()
                 ?.jsonObject?.get("text")
                 ?.jsonPrimitive?.contentOrNull
                 ?: throw ProviderException("Missing Edge translation text at index $idx")
-            translated
         }
     }
 
@@ -187,7 +206,7 @@ class MicrosoftEdgeTranslateProvider(
             HttpRequestSpec(
                 method = "GET",
                 url = authUrl,
-                headers = mapOf("User-Agent" to "Mozilla/5.0 Edge/130.0"),
+                headers = mapOf("User-Agent" to EDGE_USER_AGENT),
                 timeoutMillis = 5_000L,
             ),
         )
@@ -239,7 +258,12 @@ class GoogleGtxTranslateProvider(
         return request.texts.map { text ->
             val url = "$endpointUrl?client=gtx&sl=${urlEncode(sl)}&tl=${urlEncode(tl)}&dt=t&q=${urlEncode(text)}"
             val resp = httpTransport.execute(
-                HttpRequestSpec(method = "GET", url = url, timeoutMillis = 6_000L),
+                HttpRequestSpec(
+                    method = "GET",
+                    url = url,
+                    headers = mapOf("User-Agent" to EDGE_USER_AGENT),
+                    timeoutMillis = 6_000L,
+                ),
             )
             if (!resp.isSuccess) {
                 throw ProviderException("Google GTX HTTP ${resp.statusCode}")
@@ -260,7 +284,8 @@ class GoogleGtxTranslateProvider(
 }
 
 /**
- * Tier 1 Priority 4: MyMemory public translation API last-resort fallback.
+ * Tier 1 Priority 4: MyMemory public translation API last-resort fallback,
+ * hardened against HTTP-200 anonymous quota exhaustion warning strings.
  */
 class MyMemoryTranslateProvider(
     private val httpTransport: HttpTransport,
@@ -289,16 +314,26 @@ class MyMemoryTranslateProvider(
             val obj = runCatching { json.parseToJsonElement(resp.body).jsonObject }.getOrElse {
                 throw ProviderException("Malformed MyMemory JSON", it)
             }
-            obj["responseData"]?.jsonObject?.get("translatedText")?.jsonPrimitive?.contentOrNull
+            val statusField = obj["responseStatus"]?.jsonPrimitive?.contentOrNull
+            if (statusField != null && statusField != "200") {
+                throw ProviderException("MyMemory Logical Status $statusField")
+            }
+            val translated = obj["responseData"]?.jsonObject?.get("translatedText")?.jsonPrimitive?.contentOrNull
                 ?.takeIf { it.isNotBlank() }
                 ?: throw ProviderException("Empty MyMemory translatedText")
+
+            if (translated.startsWith("MYMEMORY WARNING", ignoreCase = true) ||
+                translated.startsWith("INVALID LANGUAGE PAIR", ignoreCase = true)
+            ) {
+                throw ProviderException("MyMemory quota or parameter error: ${translated.take(80)}")
+            }
+            translated
         }
     }
 }
 
 /**
- * Tier 2 PKCE-authenticated LLM provider (TokenDance / OpenRouter `:free` pool),
- * injecting boundary glossary locks and System 1 vibe tone for immersive polishing.
+ * Tier 2 PKCE-authenticated LLM provider (TokenDance / OpenRouter `:free` pool).
  */
 class AuthenticatedLlmTranslateProvider(
     override val id: String,
@@ -326,11 +361,14 @@ class AuthenticatedLlmTranslateProvider(
             ""
         }
 
+        val srcName = humanReadableLanguageName(request.sourceLang, "the source language")
+        val tgtName = humanReadableLanguageName(request.targetLang, "Simplified Chinese")
+
         val systemPrompt = buildString {
             append("You are an immersive Minecraft localization engine. ")
             append("Environment style: ${request.archetype.name.lowercase()}. ")
             append("Tone: ${request.vibeTone.name.lowercase()}. ")
-            append("Translate each JSON array item from ${request.sourceLang.ifBlank { "auto" }} to ${request.targetLang}.")
+            append("Translate each JSON array item from $srcName to $tgtName.")
             append(glossarySection)
             append(" Preserve all ⟦0⟧, {0}, and §P0§ placeholders verbatim. ")
             append("Return ONLY a valid JSON array of translated strings with the exact same length.")
@@ -413,6 +451,25 @@ class AuthenticatedLlmTranslateProvider(
             )
     }
 }
+
+private const val EDGE_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+
+private fun humanReadableLanguageName(langCode: String, defaultName: String): String =
+    when (Languages.normalize(langCode)) {
+        Languages.ZH_CN -> "Simplified Chinese"
+        Languages.ZH_TW -> "Traditional Chinese"
+        Languages.EN -> "English"
+        Languages.JA -> "Japanese"
+        Languages.KO -> "Korean"
+        Languages.RU -> "Russian"
+        Languages.ES -> "Spanish"
+        Languages.FR -> "French"
+        Languages.DE -> "German"
+        Languages.PT -> "Portuguese"
+        Languages.UNKNOWN -> defaultName
+        else -> langCode
+    }
 
 private fun extractOpenAiMessageContent(json: Json, rawBody: String): String {
     val root = runCatching { json.parseToJsonElement(rawBody).jsonObject }.getOrElse {

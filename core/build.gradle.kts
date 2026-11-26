@@ -52,7 +52,14 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    val liveE2e = providers.gradleProperty("vibetranslate.live.e2e")
+        .orElse(providers.systemProperty("vibetranslate.live.e2e"))
+        .orNull
+    if (liveE2e != null) {
+        systemProperty("vibetranslate.live.e2e", liveE2e)
+    }
     testLogging {
         events("passed", "skipped", "failed")
+        showStandardStreams = liveE2e == "true"
     }
 }

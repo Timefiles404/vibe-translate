@@ -398,4 +398,27 @@ class LoopbackPkceAuthenticator(
     }
 
     private fun urlEncode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8)
+
+    companion object {
+        /**
+         * Safely opens an `http`/`https` authorization URI in the OS default browser using pure `java.base`
+         * `ProcessBuilder` without shell interpolation or `java.desktop` / MC version-specific `Util` coupling.
+         */
+        fun openDefaultSystemBrowser(authorizationUrl: String): Boolean {
+            return runCatching {
+                val uri = URI.create(authorizationUrl)
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                require(scheme == "http" || scheme == "https") { "Unsupported URI scheme: $scheme" }
+                val safeUrl = uri.toASCIIString()
+                val os = System.getProperty("os.name").orEmpty().lowercase()
+                val cmd = when {
+                    os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", safeUrl)
+                    os.contains("mac") -> listOf("open", safeUrl)
+                    else -> listOf("xdg-open", safeUrl)
+                }
+                ProcessBuilder(cmd).redirectErrorStream(true).start()
+                true
+            }.getOrDefault(false)
+        }
+    }
 }

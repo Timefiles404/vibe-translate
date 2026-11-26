@@ -15,7 +15,7 @@ object TemplateNormalizer {
     // Group 1 matches protected tokens that must NOT have their digits extracted;
     // Group 2 matches standalone numeric/timer values (including comma-formatted numbers, decimals, mm:ss).
     private val TOKEN_OR_NUMBER_REGEX = Regex(
-        """(⟦\d+⟧|§P\d+§|\{\d+\}|§[0-9a-fk-orxA-FK-ORX]|#[0-9a-fA-F]{6})|((?<![A-Za-z0-9_])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])\d+:\d{2}(?::\d{2})?(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_]))""",
+        """(⟦\d+⟧|§[PM]\d+§|\{\d+\}|§[0-9a-fk-orxA-FK-ORX]|#[0-9a-fA-F]{6})|((?<![A-Za-z0-9_])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])\d+:\d{2}(?::\d{2})?(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_]))""",
     )
 
     private val ARG_SLOT_REGEX = Regex("""\{(\d+)\}""")
