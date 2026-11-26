@@ -5,6 +5,11 @@
   "plugin": "dev.vibetranslate.mixin.VibeTranslateMixinPlugin",
   "compatibilityLevel": "${mixin_java_level}",
   "client": [
+    "ClientLanguageMixin",
+    "ItemStackMixin",
+    "ChatComponentMixin",
+    "ChatScreenMixin",
+    "EditBoxImeMixin"
   ],
   "injectors": {
     "defaultRequire": 1

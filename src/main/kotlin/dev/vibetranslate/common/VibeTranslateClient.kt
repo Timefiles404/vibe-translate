@@ -1,5 +1,6 @@
 package dev.vibetranslate.common
 
+import dev.vibetranslate.common.runtime.ClientSessionRuntime
 import dev.vibetranslate.core.VibeTranslateCore
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
@@ -18,10 +19,14 @@ object VibeTranslateClient {
         if (initialized) return
         initialized = true
         logger.info(
-            "[{}] Initialized zero-GUI client runtime on {} (schema v{})",
+            "[{}] Initializing zero-GUI client runtime on {} (schema v{})",
             VibeTranslateCore.MOD_NAME,
             platformName,
             VibeTranslateCore.KernelMetadata().schemaVersion,
         )
+    }
+
+    fun onGameClientReady() {
+        ClientSessionRuntime.ensureBootstrapped()
     }
 }

@@ -1,0 +1,337 @@
+package dev.vibetranslate.common.runtime
+
+import dev.vibetranslate.common.VibeTranslateClient
+import dev.vibetranslate.common.hook.ClientLanguageHook
+import dev.vibetranslate.core.VibeTranslateCore
+import dev.vibetranslate.core.auth.AuthEndpoints
+import dev.vibetranslate.core.auth.AuthProviderId
+import dev.vibetranslate.core.auth.CredentialStore
+import dev.vibetranslate.core.auth.LoopbackPkceAuthenticator
+import dev.vibetranslate.core.boundary.BoundaryKey
+import dev.vibetranslate.core.boundary.TranslationBoundary
+import dev.vibetranslate.core.cache.L1TranslationCache
+import dev.vibetranslate.core.cache.L2BoundaryStore
+import dev.vibetranslate.core.net.JdkHttpClientTransport
+import dev.vibetranslate.core.pipeline.DoNotTranslateGuard
+import dev.vibetranslate.core.pipeline.MicroBatchScheduler
+import dev.vibetranslate.core.pipeline.SessionEpochManager
+import dev.vibetranslate.core.pipeline.TranslationCoordinator
+import dev.vibetranslate.core.provider.AuthenticatedLlmTranslateProvider
+import dev.vibetranslate.core.provider.BilibiliIndexTranslateProvider
+import dev.vibetranslate.core.provider.CircuitBreaker
+import dev.vibetranslate.core.provider.GoogleGtxTranslateProvider
+import dev.vibetranslate.core.provider.ManagedProviderSlot
+import dev.vibetranslate.core.provider.MicrosoftEdgeTranslateProvider
+import dev.vibetranslate.core.provider.MyMemoryTranslateProvider
+import dev.vibetranslate.core.provider.TokenBucketRateLimiter
+import dev.vibetranslate.core.provider.WaterfallTranslationRouter
+import dev.vibetranslate.core.vibe.AdaptiveVibeDecisionEngine
+import dev.vibetranslate.core.vibe.JevDecisionEngine
+import dev.vibetranslate.core.vibe.LocalHeuristicDecisionEngine
+import dev.vibetranslate.core.vibe.UserLanguageProfiler
+import java.nio.file.Path
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import net.minecraft.client.Minecraft
+//? if fabric {
+import net.fabricmc.loader.api.FabricLoader
+//?}
+//? if neoforge {
+/*import net.neoforged.fml.ModList
+*///?}
+//? if forge {
+/*import net.minecraftforge.fml.ModList
+*///?}
+
+/**
+ * Central client-side translation session runtime managing `:core` instances,
+ * environment boundary transitions (`server:` / `world:` / `pack:`), online player shielding,
+ * and `sessionEpoch` invalidation.
+ */
+object ClientSessionRuntime {
+
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val l2Stores = ConcurrentHashMap<BoundaryKey, L2BoundaryStore>()
+
+    @Volatile
+    private var bootCompleted = false
+
+    lateinit var configRoot: Path
+        private set
+    lateinit var credentialStore: CredentialStore
+        private set
+    lateinit var httpTransport: JdkHttpClientTransport
+        private set
+    lateinit var pkceAuthenticator: LoopbackPkceAuthenticator
+        private set
+    lateinit var profiler: UserLanguageProfiler
+        private set
+    lateinit var guard: DoNotTranslateGuard
+        private set
+    lateinit var l1Cache: L1TranslationCache
+        private set
+    lateinit var decisionEngine: AdaptiveVibeDecisionEngine
+        private set
+    lateinit var waterfallRouter: WaterfallTranslationRouter
+        private set
+    lateinit var coordinator: TranslationCoordinator
+        private set
+    lateinit var packBoundary: TranslationBoundary
+        private set
+
+    val epochManager = SessionEpochManager()
+
+    @Volatile
+    private var currentWorldBoundary: TranslationBoundary? = null
+
+    @Volatile
+    private var lastSyncedEnvToken: String = ""
+
+    @Volatile
+    private var lastPlayerSyncMs: Long = 0L
+
+    @Volatile
+    private var lastLocaleCode: String = ""
+
+    fun ensureBootstrapped() {
+        if (bootCompleted) return
+        synchronized(this) {
+            if (bootCompleted) return
+            val mc = Minecraft.getInstance()
+            val gameDir = mc?.gameDirectory?.toPath() ?: Path.of(".")
+            configRoot = gameDir.resolve("config").resolve(VibeTranslateCore.MOD_ID)
+
+            credentialStore = CredentialStore(configRoot)
+            httpTransport = JdkHttpClientTransport()
+            pkceAuthenticator = LoopbackPkceAuthenticator(httpTransport, credentialStore)
+
+            val initialMcLang = runCatching { mc?.languageManager?.selected }.getOrNull() ?: "en_us"
+            lastLocaleCode = initialMcLang
+            profiler = UserLanguageProfiler(
+                osLocaleRaw = Locale.getDefault().toLanguageTag(),
+                mcLocaleRaw = initialMcLang,
+            )
+            guard = DoNotTranslateGuard()
+            l1Cache = L1TranslationCache(maxEntries = 12_288)
+
+            val localHeuristic = LocalHeuristicDecisionEngine(guard)
+            val jevEngine = JevDecisionEngine(
+                httpTransport = httpTransport,
+                bearerTokenProvider = { credentialStore.getValidToken(AuthProviderId.TOKENDANCE) },
+            )
+            decisionEngine = AdaptiveVibeDecisionEngine(
+                jevEngine = jevEngine,
+                fallbackEngine = localHeuristic,
+                hasActiveToken = { credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null },
+            )
+
+            waterfallRouter = WaterfallTranslationRouter(
+                listOf(
+                    ManagedProviderSlot(
+                        provider = AuthenticatedLlmTranslateProvider.tokenDance(credentialStore, httpTransport),
+                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 30_000L),
+                        rateLimiter = TokenBucketRateLimiter(capacity = 40.0, refillPerSecond = 12.0),
+                    ),
+                    ManagedProviderSlot(
+                        provider = AuthenticatedLlmTranslateProvider.openRouterFree(credentialStore, httpTransport),
+                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 30_000L),
+                        rateLimiter = TokenBucketRateLimiter(capacity = 25.0, refillPerSecond = 6.0),
+                    ),
+                    ManagedProviderSlot(
+                        provider = BilibiliIndexTranslateProvider(httpTransport),
+                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
+                        rateLimiter = TokenBucketRateLimiter(capacity = 30.0, refillPerSecond = 8.0),
+                    ),
+                    ManagedProviderSlot(
+                        provider = MicrosoftEdgeTranslateProvider(httpTransport),
+                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
+                        rateLimiter = TokenBucketRateLimiter(capacity = 40.0, refillPerSecond = 12.0),
+                    ),
+                    ManagedProviderSlot(
+                        provider = GoogleGtxTranslateProvider(httpTransport),
+                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 60_000L),
+                        rateLimiter = TokenBucketRateLimiter(capacity = 25.0, refillPerSecond = 6.0),
+                    ),
+                    ManagedProviderSlot(
+                        provider = MyMemoryTranslateProvider(httpTransport),
+                        circuitBreaker = CircuitBreaker(failureThreshold = 2, openCooldownMillis = 90_000L),
+                        rateLimiter = TokenBucketRateLimiter(capacity = 10.0, refillPerSecond = 1.5),
+                    ),
+                ),
+            )
+
+            val scheduler = MicroBatchScheduler(
+                scope = scope,
+                router = waterfallRouter,
+                windowMillis = 95L,
+                maxBatchSize = 16,
+            )
+
+            coordinator = TranslationCoordinator(
+                scope = scope,
+                profiler = profiler,
+                guard = guard,
+                l1Cache = l1Cache,
+                l2StoreProvider = ::getOrCreateL2Store,
+                decisionEngine = decisionEngine,
+                batchScheduler = scheduler,
+                epochManager = epochManager,
+            )
+
+            val packKey = BoundaryKey.forModpack(collectLoadedModSignatures())
+            packBoundary = loadBoundary(packKey)
+
+            bootCompleted = true
+            VibeTranslateClient.logger.info(
+                "[Vibe Translate] Session runtime ready (modpack boundary: {})",
+                packKey.id,
+            )
+        }
+    }
+
+    /**
+     * Synchronizes active world/server boundary, selected MC locale, and online player name shield.
+     * Fast non-blocking check safe to call on client hooks.
+     */
+    fun activeDynamicBoundary(): TranslationBoundary {
+        ensureBootstrapped()
+        val mc = Minecraft.getInstance() ?: return packBoundary
+
+        // 1. Sync MC language change if user switched resource language
+        val selectedLang = mc.languageManager?.selected
+        if (!selectedLang.isNullOrBlank() && selectedLang != lastLocaleCode) {
+            lastLocaleCode = selectedLang
+            profiler.updateLocales(mcLocaleRaw = selectedLang)
+            ClientLanguageHook.clearDynamicOverrides()
+        }
+
+        // 2. Determine current environment signature
+        val level = mc.level
+        if (level == null) {
+            if (lastSyncedEnvToken.isNotEmpty()) {
+                onSessionDisconnected()
+            }
+            return packBoundary
+        }
+
+        val serverData = mc.currentServer
+        val singleplayerSrv = mc.singleplayerServer
+        val envToken = when {
+            serverData != null -> "mp:${serverData.ip}"
+            singleplayerSrv != null -> "sp:${singleplayerSrv.worldData.levelName}"
+            else -> "local:client_world"
+        }
+
+        if (envToken != lastSyncedEnvToken) {
+            val prevBoundary = currentWorldBoundary
+            if (prevBoundary != null) {
+                persistBoundaryStateAsync(prevBoundary)
+            }
+            epochManager.advanceEpoch()
+            val newKey = when {
+                serverData != null -> BoundaryKey.forServer(serverData.ip)
+                singleplayerSrv != null -> BoundaryKey.forSingleplayerWorld(singleplayerSrv.worldData.levelName)
+                else -> BoundaryKey.forSingleplayerWorld("client_world")
+            }
+            currentWorldBoundary = loadBoundary(newKey)
+            lastSyncedEnvToken = envToken
+            lastPlayerSyncMs = 0L
+            VibeTranslateClient.logger.info("[Vibe Translate] Switched active boundary -> {}", newKey.id)
+        }
+
+        // 3. Refresh online player list at most once every 3 seconds
+        val now = System.currentTimeMillis()
+        if (now - lastPlayerSyncMs >= 3_000L) {
+            lastPlayerSyncMs = now
+            syncOnlinePlayers(mc)
+        }
+
+        return currentWorldBoundary ?: packBoundary
+    }
+
+    fun getOrCreateL2Store(key: BoundaryKey): L2BoundaryStore {
+        ensureBootstrapped()
+        return l2Stores.computeIfAbsent(key) { L2BoundaryStore(configRoot, it) }
+    }
+
+    fun persistBoundaryStateAsync(boundary: TranslationBoundary) {
+        val store = getOrCreateL2Store(boundary.key)
+        val profileSnap = boundary.toProfile()
+        scope.launchIo {
+            store.saveProfile(profileSnap)
+            store.saveGlossary(boundary.glossary)
+        }
+    }
+
+    private fun onSessionDisconnected() {
+        val prev = currentWorldBoundary
+        currentWorldBoundary = null
+        lastSyncedEnvToken = ""
+        epochManager.advanceEpoch()
+        guard.updateOnlinePlayers(emptyList())
+        if (prev != null) {
+            persistBoundaryStateAsync(prev)
+        }
+    }
+
+    private fun loadBoundary(key: BoundaryKey): TranslationBoundary {
+        val store = getOrCreateL2Store(key)
+        val savedProfile = store.loadProfile()
+        val savedGlossary = store.loadGlossary()
+        return TranslationBoundary(
+            key = key,
+            initialProfile = savedProfile,
+            glossary = savedGlossary,
+            guard = guard,
+        )
+    }
+
+    private fun syncOnlinePlayers(mc: Minecraft) {
+        val conn = mc.connection ?: return
+        val names = ArrayList<String>()
+        for (info in conn.onlinePlayers) {
+            val profile = info.profile ?: continue
+            //? if >=1.21.11 {
+            val name = profile.name()
+            //?}
+            //? if <=1.21.4 {
+            /*val name = profile.name
+            *///?}
+            if (!name.isNullOrBlank()) {
+                names.add(name)
+            }
+        }
+        guard.updateOnlinePlayers(names)
+    }
+
+    private fun collectLoadedModSignatures(): List<String> {
+        return runCatching {
+            //? if fabric {
+            FabricLoader.getInstance().allMods.map { mod ->
+                "${mod.metadata.id}@${mod.metadata.version.friendlyString}"
+            }
+            //?}
+            //? if neoforge {
+            /*ModList.get().mods.map { mod ->
+                "${mod.modId}@${mod.version}"
+            }
+            *///?}
+            //? if forge {
+            /*ModList.get().mods.map { mod ->
+                "${mod.modId}@${mod.version}"
+            }
+            *///?}
+        }.getOrDefault(listOf("minecraft"))
+    }
+
+    private fun CoroutineScope.launchIo(block: suspend () -> Unit) {
+        this.launch(Dispatchers.IO) {
+            runCatching { block() }
+        }
+    }
+}
