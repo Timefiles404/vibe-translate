@@ -317,11 +317,6 @@ object ComponentAstProjector {
     }
 
     private fun isTranslatableChunk(text: String): Boolean {
-        for (ch in text) {
-            val code = ch.code
-            if (code in 0xE000..0xF8FF) continue
-            if (Character.isLetter(code)) return true
-        }
-        return false
+        return FancyFontNormalizer.containsTranslatableLetter(text)
     }
 }

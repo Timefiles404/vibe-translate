@@ -75,6 +75,8 @@ class DoNotTranslateGuard {
         """^\[[^\]]{1,16}]\s+[A-Za-z0-9_]{3,16}$""",
     )
     private val singleMcUsernameCandidateRegex = Regex("""^[A-Za-z0-9_]{3,16}$""")
+    // Matches internal map/plugin snake_case identifiers like `ctt_Lobby_Sign_125`, `npc_quest_01`, `ui_panel_header`
+    private val internalSnakeIdRegex = Regex("""^[A-Za-z0-9]+(?:_[A-Za-z0-9]+){2,}$""")
     // Matches inline Minecraft slash commands inside prose (e.g. "Type /lobby to return", "Use §e/spawn§r",
     // "⟦0⟧Type ⟦1⟧/hub⟦2⟧!"), strictly avoiding URLs (`https://a.com/lobby`), fractions (`10/20`), and `yes/no`.
     private val inlineSlashCommandRegex = Regex(
@@ -92,12 +94,13 @@ class DoNotTranslateGuard {
     }
 
     fun inspect(rawText: String): GuardDecision {
-        val trimmed = rawText.trim()
+        val normalizedInput = FancyFontNormalizer.normalize(rawText)
+        val trimmed = normalizedInput.trim()
         if (trimmed.isEmpty()) return GuardDecision.Skip(SkipReason.BLANK_OR_SYMBOLS_ONLY)
         if (trimmed.startsWith("/")) return GuardDecision.Skip(SkipReason.SLASH_COMMAND)
 
         val stripped = stripFormattingAndAst(trimmed)
-        if (stripped.isEmpty() || !containsTranslatableLetter(stripped)) {
+        if (stripped.isEmpty() || !FancyFontNormalizer.containsTranslatableLetter(stripped)) {
             return GuardDecision.Skip(SkipReason.BLANK_OR_SYMBOLS_ONLY)
         }
         if (urlRegex.matches(stripped)) return GuardDecision.Skip(SkipReason.URL_OR_ADDRESS)
@@ -110,7 +113,7 @@ class DoNotTranslateGuard {
         if (stripped.length <= 8 && romanNumeralRegex.matches(stripped)) {
             return GuardDecision.Skip(SkipReason.ROMAN_NUMERAL)
         }
-        if (resourceLocationRegex.matches(stripped)) {
+        if (resourceLocationRegex.matches(stripped) || internalSnakeIdRegex.matches(stripped)) {
             return GuardDecision.Skip(SkipReason.RESOURCE_LOCATION)
         }
         if (keyHintRegex.matches(stripped)) {
@@ -124,7 +127,7 @@ class DoNotTranslateGuard {
             return GuardDecision.Skip(SkipReason.LEADERBOARD_OR_USERNAME)
         }
 
-        val (cmdMasked, commands) = shieldInlineCommands(rawText)
+        val (cmdMasked, commands) = shieldInlineCommands(normalizedInput)
         val (masked, players) = shieldOnlinePlayers(cmdMasked)
         val maskedStripped = stripFormattingAndAst(masked)
         if ((players.isNotEmpty() || commands.isNotEmpty()) && playerPlaceholderOnlyRegex.matches(maskedStripped)) {
@@ -238,15 +241,5 @@ class DoNotTranslateGuard {
         val hasLower = stripped.any { it.isLowerCase() }
         val internalUpper = stripped.drop(1).any { it.isUpperCase() }
         return hasLower && internalUpper
-    }
-
-    private fun containsTranslatableLetter(text: String): Boolean {
-        for (ch in text) {
-            val code = ch.code
-            // Ignore Private Use Area custom icon fonts (\uE000..\uF8FF)
-            if (code in 0xE000..0xF8FF) continue
-            if (Character.isLetter(code)) return true
-        }
-        return false
     }
 }

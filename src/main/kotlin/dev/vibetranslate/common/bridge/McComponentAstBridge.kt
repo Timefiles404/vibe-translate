@@ -1,8 +1,12 @@
 package dev.vibetranslate.common.bridge
 
 import dev.vibetranslate.core.pipeline.ComponentAstProjector
+import dev.vibetranslate.core.pipeline.FancyFontNormalizer
 import java.util.Optional
 import net.minecraft.network.chat.Component
+//? if >=1.21.11 {
+import net.minecraft.network.chat.FontDescription
+//?}
 import net.minecraft.network.chat.FormattedText
 import net.minecraft.network.chat.MutableComponent
 import net.minecraft.network.chat.Style
@@ -124,14 +128,37 @@ object McComponentAstBridge {
 
     private fun hasMeaningfulLetters(text: String?): Boolean {
         if (text.isNullOrBlank()) return false
-        var letters = 0
-        for (ch in text) {
-            if (Character.isLetter(ch)) {
-                letters++
-                if (letters >= 2) return true
-            }
-        }
-        return false
+        return FancyFontNormalizer.countTranslatableLetters(text, stopAt = 2) >= 2
+    }
+
+    private fun extractFontId(style: Style): String? {
+        //? if >=1.21.11 {
+        val font = style.font
+        if (font == FontDescription.DEFAULT) return null
+        return (font as? FontDescription.Resource)?.id()?.toString() ?: font.toString()
+        //?} else {
+        /*val font = style.font
+        if (font == Style.DEFAULT_FONT) return null
+        return font.toString()
+        *///?}
+    }
+
+    /**
+     * When a server uses a custom resource-pack bitmap font (e.g. Wynncraft tooltip/banner/pill,
+     * Cake Tower, Origin Realms, ItemsAdder/Oraxen) that only draws ASCII glyphs, keeping that
+     * custom font on translated CJK/non-Latin text causes missing-glyph tofu boxes (`□□□`).
+     * This resets ONLY the font property back to default while preserving 100% of colors,
+     * decorations, shadows, HoverEvent, ClickEvent, and Insertion.
+     */
+    private fun sanitizeFontForTranslatedText(style: Style, translatedText: String): Style {
+        if (!FancyFontNormalizer.containsNonAsciiLetters(translatedText)) return style
+        val fontId = extractFontId(style) ?: return style
+        if (fontId == "minecraft:default" || fontId == "minecraft:uniform") return style
+        //? if >=1.21.11 {
+        return style.withFont(FontDescription.DEFAULT)
+        //?} else {
+        /*return style.withFont(Style.DEFAULT_FONT)
+        *///?}
     }
 
     object McStyleGradientAdapter : ComponentAstProjector.GradientAdapter<Style> {
@@ -148,9 +175,10 @@ object McComponentAstBridge {
         component.visit(
             FormattedText.StyledContentConsumer<Unit> { effectiveStyle, segmentText ->
                 if (segmentText.isNotEmpty()) {
+                    val decoded = FancyFontNormalizer.decodeFontSpecificPua(segmentText, extractFontId(effectiveStyle))
                     leaves.add(
                         ComponentAstProjector.AstNode(
-                            content = ComponentAstProjector.NodeContent.Text(segmentText),
+                            content = ComponentAstProjector.NodeContent.Text(decoded),
                             style = effectiveStyle,
                         ),
                     )
@@ -173,9 +201,10 @@ object McComponentAstBridge {
         formattedText.visit(
             FormattedText.StyledContentConsumer<Unit> { effectiveStyle, segmentText ->
                 if (segmentText.isNotEmpty()) {
+                    val decoded = FancyFontNormalizer.decodeFontSpecificPua(segmentText, extractFontId(effectiveStyle))
                     leaves.add(
                         ComponentAstProjector.AstNode(
-                            content = ComponentAstProjector.NodeContent.Text(segmentText),
+                            content = ComponentAstProjector.NodeContent.Text(decoded),
                             style = effectiveStyle,
                         ),
                     )
@@ -198,7 +227,8 @@ object McComponentAstBridge {
             when (val c = node.content) {
                 is ComponentAstProjector.NodeContent.Text -> {
                     if (c.value.isNotEmpty()) {
-                        out.append(Component.literal(c.value).withStyle(node.style))
+                        val safeStyle = sanitizeFontForTranslatedText(node.style, c.value)
+                        out.append(Component.literal(c.value).withStyle(safeStyle))
                     }
                 }
                 is ComponentAstProjector.NodeContent.ImmutableAtom -> {

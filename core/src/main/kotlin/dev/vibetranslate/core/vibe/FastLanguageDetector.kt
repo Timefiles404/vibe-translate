@@ -2,6 +2,7 @@ package dev.vibetranslate.core.vibe
 
 import dev.vibetranslate.core.model.LanguageDetection
 import dev.vibetranslate.core.model.Languages
+import dev.vibetranslate.core.pipeline.FancyFontNormalizer
 import kotlin.math.min
 
 /**
@@ -74,7 +75,7 @@ object FastLanguageDetector {
     private val WORD_SPLIT_REGEX = Regex("""[^a-zA-ZÀ-ÿ0-9]+""")
 
     fun detect(rawText: String): LanguageDetection {
-        val text = PLACEHOLDER_CLEAN_REGEX.replace(rawText, " ").trim()
+        val text = FancyFontNormalizer.normalize(PLACEHOLDER_CLEAN_REGEX.replace(rawText, " ")).trim()
         if (text.isEmpty()) return LanguageDetection(Languages.UNKNOWN, 0.0)
 
         val lowerSingle = text.lowercase()
