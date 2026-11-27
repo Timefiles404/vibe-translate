@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.InputConstants
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.hook.InboundChatHook
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook
+import dev.vibetranslate.core.pipeline.FancyFontNormalizer
 import kotlin.math.tan
 import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
@@ -11,12 +12,9 @@ import net.minecraft.client.gui.Font
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
 import net.minecraft.world.entity.player.Player
-import net.minecraft.world.scores.PlayerTeam
+import net.minecraft.world.level.block.entity.SignBlockEntity
 import org.joml.Quaternionf
 import org.joml.Vector3f
-//? if >=1.21.1 {
-import net.minecraft.world.scores.DisplaySlot
-//?}
 //? if >=26.2 {
 import net.minecraft.client.gui.GuiGraphicsExtractor
 //?}
@@ -30,13 +28,13 @@ import net.minecraft.client.input.MouseButtonEvent
 //?}
 
 /**
- * Crosshair / In-World Double-Tap `Alt` (Hold 2nd) Client-Only Screen-Freeze Controller.
+ * Crosshair / In-World Double-Tap `Alt` (Hold 2nd) Client-Only 3D Text Inspect Controller.
  *
  * - Single-hold `Alt`: pure 0ms original-text peek without interrupting movement or camera!
  * - Double-Tap `Alt` (tap `Alt` once, then press & hold `Alt` a second time within 420ms):
- *   opens the 100% transparent, non-pausing [HudAltInspectScreen] (client-only cursor/overlay freeze,
- *   never pauses/freezes player or server ticks). Releasing `Alt` (when not typing in a popover),
- *   pressing `Esc`, or right-clicking empty space snaps back to normal crosshair view immediately!
+ *   opens the 100% transparent, non-pausing [HudAltInspectScreen] dedicated exclusively to
+ *   **3D in-world text** (Holograms, ArmorStand Nametags, `Display.TextDisplay`, and 3D Signs).
+ *   Never duplicates or obstructs 2D HUD elements (BossBar, ActionBar, Hotbar, Title, Chat).
  */
 object HudAltInspectController {
 
@@ -129,13 +127,17 @@ object HudAltInspectController {
 }
 
 /**
- * 100% transparent, non-pausing Crosshair Alt-Freeze Inspection Screen.
- * Snapshots all visible HUD & 3D world text elements at the moment `Alt` is held, freezes them
- * in place with exact screen coordinates, and lets the player drag-select or click any term to annotate/vote.
+ * 100% transparent, non-pausing Crosshair Double-Tap `Alt` 3D Text Inspection Screen.
+ *
+ * Exclusively projects and freezes **in-world 3D text** (3D Signs / Hanging Signs, ArmorStand Holograms,
+ * Named Non-Player Entities, and `Display.TextDisplay` entities) onto their exact 2D screen coordinates
+ * so players can drag-select or click words to annotate/vote — leaving 2D HUD bars (BossBar, ActionBar,
+ * Hotbar, Title) completely untouched and unobstructed!
  */
-class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自由划词")) {
+class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 自由划词")) {
 
     private var frozenSpecs: List<InlineAnnotationOverlay.FrozenHudLineSpec> = emptyList()
+    private var capturedObjectCount: Int = 0
     private var snapshotCaptured: Boolean = false
 
     override fun isPauseScreen(): Boolean = false
@@ -144,7 +146,7 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自�
         super.init()
         if (!snapshotCaptured) {
             snapshotCaptured = true
-            frozenSpecs = captureFrozenFrameSpecs()
+            frozenSpecs = captureProjected3dWorldSpecs()
         }
     }
 
@@ -153,7 +155,7 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自�
         InlineAnnotationOverlay.onScreenClosed()
     }
 
-    // 100% transparent — never darken or blur the live frozen game world!
+    // 100% transparent — never darken or blur the live game world!
     //? if >=26.2 {
     override fun extractBackground(graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, partialTick: Float) {
         // intentionally transparent
@@ -307,22 +309,19 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自�
     ) {
         val font = Minecraft.getInstance()?.font ?: return
 
-        // Subtle 1px cyan frame around viewport indicating frozen crosshair inspect mode
-        val frameColor = 0x7738E8C6
-        painter.fillRect(0, 0, this.width, 1, frameColor)
-        painter.fillRect(0, this.height - 1, this.width, this.height, frameColor)
-        painter.fillRect(0, 0, 1, this.height, frameColor)
-        painter.fillRect(this.width - 1, 0, this.width, this.height, frameColor)
-
-        // Compact top status pill
-        val countHint = if (frozenSpecs.isEmpty()) "当前画面无捕获文本" else "已冻结 ${frozenSpecs.size} 条 HUD/全息文本"
-        val banner = Component.literal("✦ 双击 ALT 自由划词 · $countHint · 拖拽标注 / 点击高亮词查看 · 松开 Alt 或 Esc/右键秒回")
+        // Minimal unobtrusive top pill (zero border clutter, zero 2D HUD obstruction)
+        val countHint = if (capturedObjectCount == 0) {
+            "当前视野内未发现 3D 悬浮字或告示牌"
+        } else {
+            "捕获 $capturedObjectCount 处 3D 悬浮字/告示牌"
+        }
+        val banner = Component.literal("✦ 3D 划词标注 · $countHint · 拖选标注 / 点击高亮词 · 松开 Alt 或 Esc 返回")
             .withStyle(ChatFormatting.AQUA)
         val bw = font.width(banner) + 14
         val bx = ((this.width - bw) / 2).coerceAtLeast(4)
-        painter.fillRect(bx, 4, bx + bw, 17, 0xDF0F172A.toInt())
+        painter.fillRect(bx, 4, bx + bw, 16, 0xD80F172A.toInt())
         painter.fillRect(bx, 4, bx + bw, 5, 0xCC38E8C6.toInt())
-        painter.drawText(font, banner, bx + 7, 7, 0xFF7CE8FF.toInt())
+        painter.drawText(font, banner, bx + 7, 6, 0xFF7CE8FF.toInt())
 
         InlineAnnotationOverlay.renderFrozenHudOverlay(
             specs = frozenSpecs,
@@ -334,184 +333,23 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自�
         )
     }
 
-    private fun captureFrozenFrameSpecs(): List<InlineAnnotationOverlay.FrozenHudLineSpec> {
+    private data class Projected3dBlock(
+        val lines: List<Component>,
+        val anchorX: Int,
+        val anchorY: Int,
+        val distSq: Double,
+    )
+
+    private fun captureProjected3dWorldSpecs(): List<InlineAnnotationOverlay.FrozenHudLineSpec> {
         val mc = Minecraft.getInstance() ?: return emptyList()
         val font = mc.font ?: return emptyList()
-        val specs = ArrayList<InlineAnnotationOverlay.FrozenHudLineSpec>()
-
-        // 1. Visible HUD Chat lines (bottom-left, exact vanilla coordinates)
-        InboundChatHook.resolveChatBridge(mc)?.let { chatBridge ->
-            val trimmed = chatBridge.`vibetranslate$getTrimmedMessages`()
-            val scrollPos = chatBridge.`vibetranslate$getChatScrollbarPos`().coerceAtLeast(0)
-            val scale = chatBridge.`vibetranslate$getChatScale`().coerceIn(0.1, 1.0)
-            val lineH = chatBridge.`vibetranslate$getChatLineHeight`().coerceAtLeast(8)
-            val linesPerPage = chatBridge.`vibetranslate$getChatLinesPerPage`().coerceIn(1, 12)
-            val baseY = this.height - 40
-            val visibleCount = minOf(linesPerPage, (trimmed.size - scrollPos).coerceAtLeast(0))
-            for (i in 0 until visibleCount) {
-                val msgLine = trimmed[i + scrollPos]
-                val yTop = (baseY - (i + 1) * lineH * scale).toInt()
-                val yBot = (baseY - i * lineH * scale).toInt()
-                specs.add(
-                    InlineAnnotationOverlay.FrozenHudLineSpec(
-                        component = null,
-                        formattedSeq = msgLine.content(),
-                        x = 4,
-                        y = yTop,
-                        height = (yBot - yTop).coerceAtLeast(8),
-                        scale = scale,
-                        drawPillBackdrop = false, // vanilla HUD chat already draws under our transparent screen
-                        drawText = false,
-                    ),
-                )
-            }
-        }
-
-        // 2. Sidebar Scoreboard (right edge, exact vanilla MC layout, raw untranslated components)
-        captureSidebarScoreboard(mc, font, specs)
-
-        // 3. BossBars, ActionBar, Held-Item Name, Title & Subtitle
-        val liveHud = WorldAndHudTranslationHook.snapshotRecentRawHud()
-        var bossY = 22
-        for (boss in liveHud.bossBars.take(4)) {
-            val w = font.width(boss)
-            specs.add(
-                InlineAnnotationOverlay.FrozenHudLineSpec(
-                    component = boss,
-                    formattedSeq = null,
-                    x = ((this.width - w) / 2).coerceAtLeast(6),
-                    y = bossY,
-                    height = 10,
-                ),
-            )
-            bossY += 14
-        }
-
-        liveHud.title?.let { t ->
-            val w = font.width(t)
-            specs.add(
-                InlineAnnotationOverlay.FrozenHudLineSpec(
-                    component = t,
-                    formattedSeq = null,
-                    x = ((this.width - w) / 2).coerceAtLeast(6),
-                    y = (this.height / 2) - 24,
-                    height = 10,
-                ),
-            )
-        }
-        liveHud.subtitle?.let { sub ->
-            val w = font.width(sub)
-            specs.add(
-                InlineAnnotationOverlay.FrozenHudLineSpec(
-                    component = sub,
-                    formattedSeq = null,
-                    x = ((this.width - w) / 2).coerceAtLeast(6),
-                    y = (this.height / 2) - 10,
-                    height = 10,
-                ),
-            )
-        }
-        liveHud.actionBar?.let { ab ->
-            val w = font.width(ab)
-            specs.add(
-                InlineAnnotationOverlay.FrozenHudLineSpec(
-                    component = ab,
-                    formattedSeq = null,
-                    x = ((this.width - w) / 2).coerceAtLeast(6),
-                    y = (this.height - 68).coerceAtLeast(24),
-                    height = 10,
-                ),
-            )
-        }
-        liveHud.heldItem?.let { held ->
-            val w = font.width(held)
-            specs.add(
-                InlineAnnotationOverlay.FrozenHudLineSpec(
-                    component = held,
-                    formattedSeq = null,
-                    x = ((this.width - w) / 2).coerceAtLeast(6),
-                    y = (this.height - 54).coerceAtLeast(36),
-                    height = 10,
-                ),
-            )
-        }
-
-        // 4. 3D World Holograms / ArmorStand Nametags / Display.TextDisplay projected onto screen!
-        captureProjected3dLabels(mc, font, liveHud.textDisplaysByEntityId, specs)
-
-        return specs
-    }
-
-    private fun captureSidebarScoreboard(
-        mc: Minecraft,
-        font: Font,
-        out: MutableList<InlineAnnotationOverlay.FrozenHudLineSpec>,
-    ) {
-        val level = mc.level ?: return
-        val scoreboard = level.scoreboard
-
-        //? if >=1.21.1 {
-        val objective = scoreboard.getDisplayObjective(DisplaySlot.SIDEBAR) ?: return
-        val titleComp = objective.displayName
-        val ordered = scoreboard.listPlayerScores(objective)
-            .filter { !it.isHidden }
-            .sortedWith(compareByDescending<net.minecraft.world.scores.PlayerScoreEntry> { it.value }.thenBy { it.owner.lowercase() })
-            .take(15)
-        val rows = ordered.map { entry ->
-            val team = scoreboard.getPlayersTeam(entry.owner)
-            PlayerTeam.formatNameForTeam(team, entry.ownerName())
-        }
-        //?}
-        //? if <=1.20.1 {
-        /*val objective = scoreboard.getDisplayObjective(1) ?: return
-        val titleComp = objective.displayName
-        val ordered = scoreboard.getPlayerScores(objective)
-            .filter { it.owner != null && !it.owner.startsWith("#") }
-            .sortedWith(compareByDescending<net.minecraft.world.scores.Score> { it.score }.thenBy { it.owner.lowercase() })
-            .take(15)
-        val rows = ordered.map { score ->
-            val team = scoreboard.getPlayersTeam(score.owner)
-            PlayerTeam.formatNameForTeam(team, Component.literal(score.owner))
-        }
-        *///?}
-
-        val allLines = ArrayList<Component>(rows.size + 1)
-        allLines.add(titleComp)
-        allLines.addAll(rows)
-        val maxW = allLines.maxOfOrNull { font.width(it) }?.coerceAtLeast(40) ?: return
-        val totalH = allLines.size * 10
-        val startX = (this.width - maxW - 8).coerceAtLeast(6)
-        val startY = ((this.height - totalH) / 2).coerceIn(22, (this.height - totalH - 12).coerceAtLeast(22))
-
-        allLines.forEachIndexed { idx, comp ->
-            if (comp.string.isNotBlank()) {
-                out.add(
-                    InlineAnnotationOverlay.FrozenHudLineSpec(
-                        component = comp,
-                        formattedSeq = null,
-                        x = startX,
-                        y = startY + idx * 10,
-                        height = 10,
-                        drawPillBackdrop = true,
-                        drawText = true,
-                    ),
-                )
-            }
-        }
-    }
-
-    private fun captureProjected3dLabels(
-        mc: Minecraft,
-        font: Font,
-        textDisplaysByEntityId: Map<Int, Component>,
-        out: MutableList<InlineAnnotationOverlay.FrozenHudLineSpec>,
-    ) {
-        val level = mc.level ?: return
+        val level = mc.level ?: return emptyList()
+        val player = mc.player ?: return emptyList()
         //? if >=26.2 {
-        val camera = mc.gameRenderer?.mainCamera() ?: return
+        val camera = mc.gameRenderer?.mainCamera() ?: return emptyList()
         //?}
         //? if <26.2 {
-        /*val camera = mc.gameRenderer?.mainCamera ?: return
+        /*val camera = mc.gameRenderer?.mainCamera ?: return emptyList()
         *///?}
         //? if >=1.21.11 {
         val camPos = camera.position()
@@ -525,79 +363,123 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自�
         val aspect = this.width.toDouble() / this.height.coerceAtLeast(1).toDouble()
         val halfTanX = halfTanY * aspect
 
-        data class ProjectedLabel(val comp: Component, val sx: Int, val sy: Int, val distSq: Double)
-        val projected = ArrayList<ProjectedLabel>()
+        fun projectWorldPoint(wx: Double, wy: Double, wz: Double, maxDistSq: Double): Triple<Int, Int, Double>? {
+            val dx = wx - camPos.x
+            val dy = wy - camPos.y
+            val dz = wz - camPos.z
+            val distSq = dx * dx + dy * dy + dz * dz
+            if (distSq > maxDistSq || distSq < 0.25) return null
 
+            val v = Vector3f(dx.toFloat(), dy.toFloat(), dz.toFloat())
+            invRot.transform(v)
+            val depth = -v.z.toDouble()
+            if (depth <= 0.2) return null
+
+            val ndcX = v.x.toDouble() / (depth * halfTanX)
+            val ndcY = v.y.toDouble() / (depth * halfTanY)
+            if (ndcX < -0.96 || ndcX > 0.96 || ndcY < -0.92 || ndcY > 0.92) return null
+
+            val sx = ((ndcX + 1.0) * 0.5 * this.width).toInt()
+            val sy = ((1.0 - ndcY) * 0.5 * this.height).toInt()
+            return Triple(sx, sy, distSq)
+        }
+
+        val blocks = ArrayList<Projected3dBlock>()
+        val textDisplaysByEntityId = WorldAndHudTranslationHook.snapshotRecentRawHud().textDisplaysByEntityId
+
+        // 1. 3D Holograms / ArmorStand Nametags / Named Non-Player Entities / Display.TextDisplay
         for (entity in level.entitiesForRendering()) {
             if (entity is Player) continue
             val rawLabel: Component? = textDisplaysByEntityId[entity.id]
                 ?: entity.customName?.takeIf { it.string.isNotBlank() }
-            if (rawLabel == null || rawLabel.string.isBlank()) continue
+            if (rawLabel == null) continue
 
-            val dx = entity.x - camPos.x
-            val dy = (entity.y + entity.bbHeight + 0.35) - camPos.y
-            val dz = entity.z - camPos.z
-            val distSq = dx * dx + dy * dy + dz * dz
-            if (distSq > 26.0 * 26.0 || distSq < 0.25) continue
+            val splitLines = extractReadableLines(rawLabel)
+            if (splitLines.isEmpty()) continue
 
-            val v = Vector3f(dx.toFloat(), dy.toFloat(), dz.toFloat())
-            invRot.transform(v)
-            // In Minecraft camera space, forward is -Z, right is +X, up is +Y
-            val depth = -v.z.toDouble()
-            if (depth <= 0.2) continue
+            val proj = projectWorldPoint(entity.x, entity.y + entity.bbHeight + 0.35, entity.z, 26.0 * 26.0)
+                ?: continue
+            blocks.add(Projected3dBlock(splitLines, proj.first, proj.second, proj.third))
+        }
 
-            val ndcX = (v.x.toDouble() / (depth * halfTanX))
-            val ndcY = (v.y.toDouble() / (depth * halfTanY))
-            if (ndcX < -0.95 || ndcX > 0.95 || ndcY < -0.92 || ndcY > 0.92) continue
+        // 2. 3D Signs & Hanging Signs in loaded chunks around player (within 20 blocks)
+        val centerChunkX = player.blockPosition().x shr 4
+        val centerChunkZ = player.blockPosition().z shr 4
+        val chunkSource = level.chunkSource
+        for (cx in (centerChunkX - 2)..(centerChunkX + 2)) {
+            for (cz in (centerChunkZ - 2)..(centerChunkZ + 2)) {
+                val chunk = chunkSource.getChunk(cx, cz, false) ?: continue
+                for (be in chunk.blockEntities.values) {
+                    if (be !is SignBlockEntity) continue
+                    val pos = be.blockPos
+                    val proj = projectWorldPoint(pos.x + 0.5, pos.y + 0.65, pos.z + 0.5, 20.0 * 20.0)
+                        ?: continue
 
-            val screenX = ((ndcX + 1.0) * 0.5 * this.width).toInt()
-            val screenY = ((1.0 - ndcY) * 0.5 * this.height).toInt()
+                    //? if >=26.3 {
+                    val signText = be.getText(be.getSlotPlayerIsFacing(player))
+                    //?}
+                    //? if <=26.2 {
+                    /*val signText = if (be.isFacingFrontText(player)) be.frontText else be.backText
+                    *///?}
+                    val readableSignLines = signText.getMessages(false)
+                        .filter { FancyFontNormalizer.containsTranslatableLetter(it.string) }
+                    if (readableSignLines.isEmpty()) continue
 
-            // Split multi-line TextDisplay components cleanly into selectable rows
-            val plainLines = rawLabel.string.split('\n')
-            if (plainLines.size <= 1) {
-                projected.add(ProjectedLabel(rawLabel, screenX, screenY, distSq))
-            } else {
-                plainLines.forEachIndexed { lineIdx, txt ->
-                    if (txt.isNotBlank()) {
-                        projected.add(
-                            ProjectedLabel(
-                                Component.literal(txt).withStyle(rawLabel.style),
-                                screenX,
-                                screenY + lineIdx * 10,
-                                distSq,
-                            ),
-                        )
-                    }
+                    blocks.add(Projected3dBlock(readableSignLines, proj.first, proj.second, proj.third))
                 }
             }
         }
 
-        // Keep up to 18 closest projected 3D labels & gently de-overlap vertically
+        // Place up to 16 closest 3D text blocks cleanly on screen (strictly avoiding bottom hotbar & top banner)
+        val out = ArrayList<InlineAnnotationOverlay.FrozenHudLineSpec>()
         val placedRects = ArrayList<IntArray>()
-        for (item in projected.sortedBy { it.distSq }.take(18)) {
-            val w = font.width(item.comp)
-            val x = (item.sx - w / 2).coerceIn(6, (this.width - w - 6).coerceAtLeast(6))
-            var y = item.sy.coerceIn(22, (this.height - 20).coerceAtLeast(22))
-            for (attempt in 0 until 6) {
+        val safeTopY = 22
+        val safeBottomY = (this.height - 54).coerceAtLeast(safeTopY + 20)
+
+        var placedObjects = 0
+        for (block in blocks.sortedBy { it.distSq }.take(16)) {
+            val blockW = block.lines.maxOfOrNull { font.width(it) }?.coerceAtLeast(24) ?: continue
+            val blockH = block.lines.size * 10
+            val x = (block.anchorX - blockW / 2).coerceIn(6, (this.width - blockW - 6).coerceAtLeast(6))
+            var y = (block.anchorY - blockH / 2).coerceIn(safeTopY, (safeBottomY - blockH).coerceAtLeast(safeTopY))
+
+            for (attempt in 0 until 8) {
                 val collides = placedRects.any { r ->
-                    x < r[2] + 4 && x + w + 4 > r[0] && y < r[3] + 2 && y + 11 > r[1]
+                    x < r[2] + 6 && x + blockW + 6 > r[0] && y < r[3] + 4 && y + blockH + 4 > r[1]
                 }
                 if (!collides) break
-                y = (y + 12).coerceAtMost((this.height - 16).coerceAtLeast(22))
+                val nextY = y + blockH + 6
+                y = if (nextY + blockH <= safeBottomY) nextY else (y - blockH - 6).coerceAtLeast(safeTopY)
             }
-            placedRects.add(intArrayOf(x, y, x + w, y + 10))
-            out.add(
-                InlineAnnotationOverlay.FrozenHudLineSpec(
-                    component = item.comp,
-                    formattedSeq = null,
-                    x = x,
-                    y = y,
-                    height = 10,
-                    drawPillBackdrop = true,
-                    drawText = true,
-                ),
-            )
+            placedRects.add(intArrayOf(x, y, x + blockW, y + blockH))
+            placedObjects++
+
+            block.lines.forEachIndexed { idx, lineComp ->
+                val lineW = font.width(lineComp)
+                val centeredX = x + ((blockW - lineW) / 2).coerceAtLeast(0)
+                out.add(
+                    InlineAnnotationOverlay.FrozenHudLineSpec(
+                        component = lineComp,
+                        formattedSeq = null,
+                        x = centeredX,
+                        y = y + idx * 10,
+                        height = 10,
+                        drawPillBackdrop = true,
+                        drawText = true,
+                    ),
+                )
+            }
         }
+        capturedObjectCount = placedObjects
+        return out
+    }
+
+    private fun extractReadableLines(comp: Component): List<Component> {
+        val raw = comp.string
+        if (!FancyFontNormalizer.containsTranslatableLetter(raw)) return emptyList()
+        if (!raw.contains('\n')) return listOf(comp)
+        return raw.split('\n')
+            .filter { FancyFontNormalizer.containsTranslatableLetter(it) }
+            .map { Component.literal(it).withStyle(comp.style) }
     }
 }
