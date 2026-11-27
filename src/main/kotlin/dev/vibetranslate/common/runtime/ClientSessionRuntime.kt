@@ -419,6 +419,20 @@ object ClientSessionRuntime {
         return current.key.id
     }
 
+    fun forceActivateCurrentBoundary(): String {
+        ensureBootstrapped()
+        val current = currentWorldBoundary ?: packBoundary
+        val userLang = profiler.preferredLanguage()
+        current.forceActivate(userPreferredLang = userLang)
+        persistBoundaryStateAsync(current)
+        diagnostics.recordEvent(
+            category = DiagnosticsEventCategory.BOUNDARY,
+            level = "INFO",
+            summary = "Force-activated ${current.key.id} -> ACTIVE (dominant=${current.dominantLanguage})",
+        )
+        return "${current.key.id} (dominant=${current.dominantLanguage})"
+    }
+
     fun buildEnvironmentSnapshot(): EnvironmentDiagnosticSnapshot {
         ensureBootstrapped()
         val active = currentWorldBoundary ?: packBoundary

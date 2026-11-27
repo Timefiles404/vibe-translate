@@ -89,7 +89,8 @@ object InboundChatHook {
         }
 
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
-        if (boundary.isDormant) return
+        val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(originalMessage)
+        if (boundary.isDormant && !isServerAuthored) return
 
         val astRoot = McComponentAstBridge.toAstNode(originalMessage)
         val resolution = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
@@ -99,6 +100,7 @@ object InboundChatHook {
             mergeStyle = McComponentAstBridge::mergeStyles,
             gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
             importance = TextImportance.CHAT,
+            allowBoundaryProbing = isServerAuthored,
             onAstReady = { translatedAst ->
                 val mc = Minecraft.getInstance() ?: return@resolveAstOrEnqueue
                 mc.execute {

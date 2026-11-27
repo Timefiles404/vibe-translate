@@ -28,11 +28,13 @@ object TooltipTranslationHook {
         reentrancyGuard.set(true)
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
-            if (boundary.isDormant) return lines
 
             var modified: ArrayList<Component>? = null
             for (i in lines.indices) {
                 val originalLine = lines[i]
+                val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(originalLine)
+                if (boundary.isDormant && !isServerAuthored) continue
+
                 val astRoot = McComponentAstBridge.toAstNode(originalLine)
                 val importance = if (i == 0) TextImportance.STANDARD_UI else TextImportance.HIGH_VALUE_LORE
 
@@ -43,6 +45,7 @@ object TooltipTranslationHook {
                     mergeStyle = McComponentAstBridge::mergeStyles,
                     gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                     importance = importance,
+                    allowBoundaryProbing = isServerAuthored,
                     onAstReady = null, // Tooltips re-query every frame while hovered -> next frame hits L1 in <0.02ms!
                 )
 

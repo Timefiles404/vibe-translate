@@ -180,17 +180,31 @@ class TranslationCoordinator(
         boundary: TranslationBoundary,
         rawText: String,
         importance: TextImportance = TextImportance.STANDARD_UI,
+        allowBoundaryProbing: Boolean = true,
         onTranslatedReady: ((String) -> Unit)? = null,
     ): SyncResolution<String> {
-        // 1. DORMANT fast-path short-circuit (0 allocations)
-        if (boundary.isDormant) {
-            return SyncResolution.Bypassed(rawText)
-        }
-
         val targetLang = profiler.preferredLanguage()
 
-        // 2. PROBING silent local observation (zero remote calls)
+        // 1. DORMANT fast-path short-circuit (with passive foreign wake-up for server-authored text)
+        if (boundary.isDormant) {
+            if (!allowBoundaryProbing) {
+                return SyncResolution.Bypassed(rawText)
+            }
+            val woke = boundary.observeForeignWakeUpWhileDormant(rawText, targetLang)
+                ?: return SyncResolution.Bypassed(rawText)
+            onBoundaryTransition?.invoke(boundary.key, woke.newState, woke.dominantLanguage)
+            val store = l2StoreProvider(boundary.key)
+            scope.launch {
+                store.saveProfile(boundary.toProfile())
+            }
+            // Fall through to translate this foreign text immediately!
+        }
+
+        // 2. PROBING silent local observation (zero remote calls; ignores vanilla client-localized UI when allowBoundaryProbing=false)
         if (boundary.state == BoundaryState.PROBING) {
+            if (!allowBoundaryProbing) {
+                return SyncResolution.Bypassed(rawText)
+            }
             val transition = boundary.observeSample(rawText, targetLang)
             if (transition != null) {
                 onBoundaryTransition?.invoke(boundary.key, transition.newState, transition.dominantLanguage)
@@ -317,9 +331,10 @@ class TranslationCoordinator(
         mergeStyle: (S, S) -> S,
         gradientAdapter: ComponentAstProjector.GradientAdapter<S>? = null,
         importance: TextImportance = TextImportance.STANDARD_UI,
+        allowBoundaryProbing: Boolean = true,
         onAstReady: ((ComponentAstProjector.AstNode<S>) -> Unit)? = null,
     ): SyncResolution<ComponentAstProjector.AstNode<S>> {
-        if (boundary.isDormant) return SyncResolution.Bypassed(rootNode)
+        if (boundary.isDormant && !allowBoundaryProbing) return SyncResolution.Bypassed(rootNode)
 
         val projected = ComponentAstProjector.project(rootNode, emptyStyle, mergeStyle, gradientAdapter)
         if (!projected.hasTranslatableSlots) {
@@ -331,6 +346,7 @@ class TranslationCoordinator(
                 boundary = boundary,
                 rawText = projected.encodedText,
                 importance = importance,
+                allowBoundaryProbing = allowBoundaryProbing,
                 onTranslatedReady = if (onAstReady != null) {
                     { translatedEncoded ->
                         onAstReady(ComponentAstProjector.reassemble(projected, translatedEncoded, gradientAdapter))

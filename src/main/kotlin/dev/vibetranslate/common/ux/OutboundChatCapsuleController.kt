@@ -970,7 +970,7 @@ object OutboundChatCapsuleController {
 
     private fun applyPolicySelection(screen: ChatScreen, inputBox: EditBox, chosen: OutboundPolicy) {
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
-        boundary.updateOutboundPolicy(chosen)
+        boundary.updateOutboundPolicy(chosen, ClientSessionRuntime.profiler.preferredLanguage())
         ClientSessionRuntime.persistBoundaryStateAsync(boundary)
         conflictCapsuleVisible = false
 

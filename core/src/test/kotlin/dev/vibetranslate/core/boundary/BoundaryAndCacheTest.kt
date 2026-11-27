@@ -76,6 +76,41 @@ class BoundaryAndCacheTest {
     }
 
     @Test
+    fun `dormant boundary automatically wakes to ACTIVE after distinct foreign server texts`() {
+        val key = BoundaryKey.forServer("mineinabyss.com")
+        val initialDormant = BoundaryProfile(
+            boundaryId = key.id,
+            state = BoundaryState.DORMANT,
+            dominantLanguage = Languages.ZH_CN,
+            outboundPolicy = OutboundPolicy.UNSET,
+        )
+        val boundary = TranslationBoundary(key, initialProfile = initialDormant)
+        assertTrue(boundary.isDormant)
+
+        // Native Chinese lines must NOT wake a DORMANT boundary
+        repeat(6) { idx ->
+            assertNull(boundary.observeForeignWakeUpWhileDormant("钻石剑 攻击伤害第 $idx 层", Languages.ZH_CN))
+        }
+        assertTrue(boundary.isDormant)
+
+        // 5 distinct foreign server-authored lines wake DORMANT -> ACTIVE (dominant = en)
+        val foreignSamples = listOf(
+            "Welcome to Orth, Delver!",
+            "Descend into the First Layer of the Abyss.",
+            "Right-click the relic appraiser to identify artifacts.",
+            "Warning: Ascent curse increases below Layer 2.",
+            "Trade request received from DelverBob.",
+        )
+        for (i in 0 until 4) {
+            assertNull(boundary.observeForeignWakeUpWhileDormant(foreignSamples[i], Languages.ZH_CN))
+        }
+        val woke = boundary.observeForeignWakeUpWhileDormant(foreignSamples[4], Languages.ZH_CN)
+        assertEquals(BoundaryState.ACTIVE, woke?.newState)
+        assertEquals(Languages.EN, boundary.dominantLanguage)
+        assertFalse(boundary.isDormant)
+    }
+
+    @Test
     fun `L1 LRU evicts least recently used entry and L2 NIO store isolates boundaries and compacts WAL`(
         @TempDir tempDir: Path,
     ) {

@@ -66,7 +66,8 @@ object WorldAndHudTranslationHook {
         reentrancyGuard.set(true)
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
-            if (boundary.isDormant) return original
+            val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(original)
+            if (boundary.isDormant && !isServerAuthored) return original
 
             val astRoot = McComponentAstBridge.toAstNode(original)
             val res = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
@@ -76,6 +77,7 @@ object WorldAndHudTranslationHook {
                 mergeStyle = McComponentAstBridge::mergeStyles,
                 gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                 importance = importance,
+                allowBoundaryProbing = isServerAuthored,
                 onAstReady = null,
             )
             return if (res is TranslationCoordinator.SyncResolution.Hit) {
@@ -110,7 +112,8 @@ object WorldAndHudTranslationHook {
         reentrancyGuard.set(true)
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
-            if (boundary.isDormant) return line
+            val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(line)
+            if (boundary.isDormant && !isServerAuthored) return line
 
             val astRoot = McComponentAstBridge.toAstNode(line)
             val res = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
@@ -120,6 +123,7 @@ object WorldAndHudTranslationHook {
                 mergeStyle = McComponentAstBridge::mergeStyles,
                 gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                 importance = TextImportance.STANDARD_UI,
+                allowBoundaryProbing = isServerAuthored,
                 onAstReady = {
                     Minecraft.getInstance().execute {
                         signInvalidator.`vibetranslate$invalidateSignCache`()
@@ -149,7 +153,8 @@ object WorldAndHudTranslationHook {
         reentrancyGuard.set(true)
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
-            if (boundary.isDormant) return text
+            val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(text)
+            if (boundary.isDormant && !isServerAuthored) return text
 
             val astRoot = McComponentAstBridge.toAstNode(text)
             val res = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
@@ -159,6 +164,7 @@ object WorldAndHudTranslationHook {
                 mergeStyle = McComponentAstBridge::mergeStyles,
                 gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                 importance = TextImportance.STANDARD_UI,
+                allowBoundaryProbing = isServerAuthored,
                 onAstReady = {
                     Minecraft.getInstance().execute {
                         invalidator.`vibetranslate$invalidateDisplayCache`()
@@ -189,7 +195,8 @@ object WorldAndHudTranslationHook {
         reentrancyGuard.set(true)
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
-            if (boundary.isDormant) return page
+            val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(page)
+            if (boundary.isDormant && !isServerAuthored) return page
 
             val astRoot = McComponentAstBridge.toAstNode(page)
             val res = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
@@ -199,6 +206,7 @@ object WorldAndHudTranslationHook {
                 mergeStyle = McComponentAstBridge::mergeStyles,
                 gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                 importance = TextImportance.HIGH_VALUE_LORE,
+                allowBoundaryProbing = isServerAuthored,
                 onAstReady = {
                     Minecraft.getInstance().execute {
                         bookRefreshCounter.incrementAndGet()
@@ -228,7 +236,8 @@ object WorldAndHudTranslationHook {
         reentrancyGuard.set(true)
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
-            if (boundary.isDormant) return page
+            val isServerAuthored = McComponentAstBridge.containsServerAuthoredTextFromFormatted(page)
+            if (boundary.isDormant && !isServerAuthored) return page
 
             val astRoot = McComponentAstBridge.toAstNodeFromFormattedText(page)
             val res = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
@@ -238,6 +247,7 @@ object WorldAndHudTranslationHook {
                 mergeStyle = McComponentAstBridge::mergeStyles,
                 gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                 importance = TextImportance.HIGH_VALUE_LORE,
+                allowBoundaryProbing = isServerAuthored,
                 onAstReady = {
                     Minecraft.getInstance().execute {
                         bookRefreshCounter.incrementAndGet()
@@ -295,7 +305,8 @@ object WorldAndHudTranslationHook {
         reentrancyGuard.set(true)
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
-            if (boundary.isDormant) return original
+            val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(original)
+            if (boundary.isDormant && !isServerAuthored) return original
 
             val astRoot = McComponentAstBridge.toAstNode(original)
             val res = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
@@ -305,6 +316,7 @@ object WorldAndHudTranslationHook {
                 mergeStyle = McComponentAstBridge::mergeStyles,
                 gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                 importance = importance,
+                allowBoundaryProbing = isServerAuthored,
                 onAstReady = { translatedAst ->
                     Minecraft.getInstance().execute {
                         if (!PlatformInputBridge.isAltDown()) {

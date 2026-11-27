@@ -185,13 +185,13 @@ class DeveloperDiagnosticsScreen : Screen(Component.literal("Vibe Translate · �
         // Dimmed backdrop
         p.fill(0, 0, this.width, this.height, 0xB8060910.toInt())
 
-        val marginX = (this.width * 0.05).toInt().coerceIn(10, 32)
-        val marginY = (this.height * 0.05).toInt().coerceIn(8, 22)
+        val marginX = (this.width * 0.04).toInt().coerceIn(8, 28)
+        val marginY = (this.height * 0.03).toInt().coerceIn(6, 16)
         val panelX1 = marginX
         val panelY1 = marginY
         val panelX2 = this.width - marginX
         val panelY2 = this.height - marginY
-        val panelW = (panelX2 - panelX1).coerceAtLeast(320)
+        val panelW = (panelX2 - panelX1).coerceAtLeast(300)
 
         // Main card + border + cyan top accent
         p.fill(panelX1 - 1, panelY1 - 1, panelX2 + 1, panelY2 + 1, 0xFF1E293B.toInt())
@@ -360,15 +360,60 @@ class DeveloperDiagnosticsScreen : Screen(Component.literal("Vibe Translate · �
 
         cursorY += tableH + 6
 
-        // 4. Bottom Action Bar Geometry (reserve bottom 26px + optional toast)
-        val footerH = 24
-        val footerY1 = panelY2 - footerH - 4
+        // 4. Bottom Action Bar Geometry (supports 1 or 2 auto-wrapped rows so buttons never clip at any GUI scale!)
+        val traceLabel = if (ClientSessionRuntime.diagnostics.liveTraceEnabled) "◉ Trace:ON" else "○ Trace:OFF"
+        val probeLabel = if (ClientSessionRuntime.probeInProgress) "⚡ 探测中..." else "⚡ 连通探测"
+        val needWake = env.activeBoundary.state != "ACTIVE"
+        val actions: List<Triple<String, Boolean, () -> Unit>> = listOf(
+            Triple("📄 导出诊断并定位", true) { triggerExportDiag() },
+            Triple("⚡ 强制激活ACTIVE", needWake) {
+                val desc = ClientSessionRuntime.forceActivateCurrentBoundary()
+                showToast("已强制激活 $desc — 现在悬停物品或接收新消息将立即翻译！", 0xFF4ADE80.toInt(), 5_500L)
+            },
+            Triple(probeLabel, false) { triggerProbe() },
+            Triple(traceLabel, ClientSessionRuntime.diagnostics.liveTraceEnabled) { toggleTrace() },
+            Triple("↺ 清L1缓存", false) {
+                ClientSessionRuntime.clearAllVolatileCaches()
+                showToast("已清空 L1 缓存与资源包动态覆盖，悬停或刷新界面将重新翻译。", 0xFF4ADE80.toInt())
+            },
+            Triple("⚙ 重置采样", false) {
+                val id = ClientSessionRuntime.resetActiveBoundaryToProbing()
+                showToast("已将当前界限 $id 重置为 PROBING 静默采样态。", 0xFFFBBF24.toInt())
+            },
+            Triple("✕ 退出Dev", false) {
+                ClientSessionRuntime.developerModeEnabled = false
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 已退出开发者模式，聊天栏开发者快捷按钮已隐藏。").withStyle(ChatFormatting.GRAY),
+                )
+                closeSelf()
+            },
+        )
+
+        val btnGap = 4
+        val btnH = 16
+        val btnRows = ArrayList<MutableList<Triple<String, Boolean, () -> Unit>>>()
+        var currentRow = ArrayList<Triple<String, Boolean, () -> Unit>>()
+        var rowW = 0
+        for (act in actions) {
+            val bw = font.width(act.first) + 10
+            if (currentRow.isNotEmpty() && rowW + btnGap + bw > contentW) {
+                btnRows.add(currentRow)
+                currentRow = ArrayList()
+                rowW = 0
+            }
+            currentRow.add(act)
+            rowW += (if (rowW > 0) btnGap else 0) + bw
+        }
+        if (currentRow.isNotEmpty()) btnRows.add(currentRow)
+
+        val footerH = btnRows.size * (btnH + 3) + 4
+        val footerY1 = panelY2 - footerH - 3
         val toastActive = toastText != null && System.currentTimeMillis() < toastUntilMs
-        val logBoxY2 = if (toastActive) footerY1 - 16 else footerY1 - 4
+        val logBoxY2 = if (toastActive) footerY1 - 15 else footerY1 - 3
 
         // 5. Scrollable Tab Panel (Recent Events / Hook Errors / Connectivity Probes)
-        val tabBarH = 16
-        if (logBoxY2 - cursorY > 40) {
+        val tabBarH = 15
+        if (logBoxY2 - cursorY > 30) {
             drawCard(p, contentX1, cursorY, contentX2, logBoxY2)
 
             var tabX = contentX1 + 4
@@ -391,7 +436,7 @@ class DeveloperDiagnosticsScreen : Screen(Component.literal("Vibe Translate · �
                     font,
                     Component.literal(title),
                     tabX + 6,
-                    cursorY + 5,
+                    cursorY + 4,
                     if (selected) 0xFFFFFFFF.toInt() else 0xFF94A3B8.toInt(),
                 )
                 clickRegions.add(ClickRegion(tabX, cursorY + 2, tabX + tw, cursorY + tabBarH) {
@@ -401,8 +446,8 @@ class DeveloperDiagnosticsScreen : Screen(Component.literal("Vibe Translate · �
                 tabX += tw + 4
             }
 
-            val listTop = cursorY + tabBarH + 4
-            val listBottom = logBoxY2 - 4
+            val listTop = cursorY + tabBarH + 3
+            val listBottom = logBoxY2 - 3
             val lineH = 10
             val visibleLines = ((listBottom - listTop) / lineH).coerceAtLeast(1)
             val lines: List<Pair<String, Int>> = buildTabLines(events, hookErrors, probes)
@@ -437,7 +482,7 @@ class DeveloperDiagnosticsScreen : Screen(Component.literal("Vibe Translate · �
 
         // Optional toast line
         if (toastActive && toastText != null) {
-            val ty = footerY1 - 14
+            val ty = footerY1 - 13
             p.fill(contentX1, ty, contentX2, ty + 12, 0xCC0F1D2E.toInt())
             p.text(
                 font,
@@ -448,40 +493,16 @@ class DeveloperDiagnosticsScreen : Screen(Component.literal("Vibe Translate · �
             )
         }
 
-        // 6. Action Buttons Row
-        val traceLabel = if (ClientSessionRuntime.diagnostics.liveTraceEnabled) "◉ Trace: ON" else "○ Trace: OFF"
-        val probeLabel = if (ClientSessionRuntime.probeInProgress) "⚡ 探测中..." else "⚡ 连通探测"
-        val actions: List<Triple<String, Boolean, () -> Unit>> = listOf(
-            Triple("📄 导出诊断并高亮文件", true) { triggerExportDiag() },
-            Triple(probeLabel, false) { triggerProbe() },
-            Triple(traceLabel, ClientSessionRuntime.diagnostics.liveTraceEnabled) { toggleTrace() },
-            Triple("↺ 清L1缓存", false) {
-                ClientSessionRuntime.clearAllVolatileCaches()
-                showToast("已清空 L1 缓存与资源包动态覆盖，悬停或刷新界面将重新翻译。", 0xFF4ADE80.toInt())
-            },
-            Triple("⚙ 重置界限", false) {
-                val id = ClientSessionRuntime.resetActiveBoundaryToProbing()
-                showToast("已将当前界限 $id 重置为 PROBING 静默采样态。", 0xFFFBBF24.toInt())
-            },
-            Triple("✕ 退出Dev模式", false) {
-                ClientSessionRuntime.developerModeEnabled = false
-                InboundChatHook.postInternalSystemNotice(
-                    Component.literal("[Vibe] 已退出开发者模式，聊天栏开发者快捷按钮已隐藏。").withStyle(ChatFormatting.GRAY),
-                )
-                closeSelf()
-            },
-        )
-
-        var bx = contentX1
-        val btnGap = 4
-        val btnH = 18
-        val by1 = footerY1 + 2
-        val by2 = by1 + btnH
-        for ((label, accent, action) in actions) {
-            val bw = (font.width(label) + 12).coerceAtMost((panelW / 3).coerceAtLeast(60))
-            if (bx + bw > contentX2 + 2) break
-            drawButton(p, font, bx, by1, bx + bw, by2, label, mouseX, mouseY, accent = accent, onClick = action)
-            bx += bw + btnGap
+        // 6. Render Action Button Rows
+        var by = footerY1 + 2
+        for (row in btnRows) {
+            var bx = contentX1
+            for ((label, accent, action) in row) {
+                val bw = font.width(label) + 10
+                drawButton(p, font, bx, by, bx + bw, by + btnH, label, mouseX, mouseY, accent = accent, onClick = action)
+                bx += bw + btnGap
+            }
+            by += btnH + 3
         }
     }
 
