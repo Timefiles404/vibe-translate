@@ -83,9 +83,10 @@ class System0PipelineTest {
         val decision = guard.inspect("Dreamweaver gave Bob a Fishing Bobber while Dream watched!")
         assertTrue(decision is DoNotTranslateGuard.GuardDecision.Proceed)
         val proceed = decision as DoNotTranslateGuard.GuardDecision.Proceed
-        assertEquals("§P0§ gave §P2§ a Fishing Bobber while §P1§ watched!", proceed.maskedText)
+        assertEquals("§P0§ gave §P1§ a Fishing Bobber while §P2§ watched!", proceed.maskedText)
+        assertEquals(listOf("Dreamweaver", "Bob", "Dream"), proceed.shieldedPlayers)
 
-        val restored = guard.restorePlayers("§P0§ 给了 §P2§ 一个浮漂，§P1§ 在旁边看着！", proceed.shieldedPlayers)
+        val restored = guard.restorePlayers("§P0§ 给了 §P1§ 一个浮漂，§P2§ 在旁边看着！", proceed.shieldedPlayers)
         assertEquals("Dreamweaver 给了 Bob 一个浮漂，Dream 在旁边看着！", restored)
     }
 

@@ -20,6 +20,14 @@ object TooltipTranslationHook {
     private val reentrancyGuard = ThreadLocal.withInitial { false }
     private val forceRawPeek = ThreadLocal.withInitial { false }
 
+    private var cachedInputLines: List<Component>? = null
+    private var cachedOutputLines: List<Component>? = null
+    private var cachedBoundaryId: String = ""
+    private var cachedInvalidationRev: Long = -1L
+    private var cachedCrowdVer: Long = -1L
+    private var cachedPutRev: Long = -1L
+    private var cachedHadMiss: Boolean = false
+
     fun <T> withForcedRawPeek(block: () -> T): T {
         val prev = forceRawPeek.get()
         forceRawPeek.set(true)
@@ -42,7 +50,22 @@ object TooltipTranslationHook {
         reentrancyGuard.set(true)
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
+            val invRev = ClientSessionRuntime.l1Cache.invalidationRevision()
+            val crowdVer = boundary.crowdsourced.version()
+            val putRev = ClientSessionRuntime.l1Cache.putRevision()
+
+            if (cachedOutputLines != null &&
+                boundary.key.id == cachedBoundaryId &&
+                invRev == cachedInvalidationRev &&
+                crowdVer == cachedCrowdVer &&
+                (!cachedHadMiss || putRev == cachedPutRev) &&
+                cachedInputLines == lines
+            ) {
+                return cachedOutputLines
+            }
+
             var modified: ArrayList<Component>? = null
+            var anyMissPending = false
 
             // 1. Always translate line 0 (item title) via lossless AST
             val titleLine = lines[0]
@@ -61,10 +84,16 @@ object TooltipTranslationHook {
                 if (res0 is TranslationCoordinator.SyncResolution.Hit) {
                     modified = ArrayList(lines)
                     modified[0] = McComponentAstBridge.fromAstNode(res0.translated)
+                } else if (res0 is TranslationCoordinator.SyncResolution.MissPending) {
+                    anyMissPending = true
                 }
             }
 
-            if (lines.size <= 1) return modified ?: lines
+            if (lines.size <= 1) {
+                val out = modified ?: lines
+                storeTooltipCache(lines, out, boundary.key.id, invRev, crowdVer, putRev, anyMissPending)
+                return out
+            }
 
             // 2. Plan multi-line prose groups for lore lines (indices 1..lastIndex)
             val loreSlice = lines.subList(1, lines.size)
@@ -103,6 +132,8 @@ object TooltipTranslationHook {
                                 modified[1 + group.startIndex + offset] =
                                     Component.literal(splitLines[offset]).withStyle(safeStyle)
                             }
+                        } else if (mergedRes is TranslationCoordinator.SyncResolution.MissPending) {
+                            anyMissPending = true
                         }
                         continue
                     }
@@ -134,17 +165,39 @@ object TooltipTranslationHook {
                     if (resolution is TranslationCoordinator.SyncResolution.Hit) {
                         if (modified == null) modified = ArrayList(lines)
                         modified[1 + loreIdx] = McComponentAstBridge.fromAstNode(resolution.translated)
+                    } else if (resolution is TranslationCoordinator.SyncResolution.MissPending) {
+                        anyMissPending = true
                     }
                 }
             }
 
-            return modified ?: lines
+            val out = modified ?: lines
+            storeTooltipCache(lines, out, boundary.key.id, invRev, crowdVer, putRev, anyMissPending)
+            return out
         } catch (t: Throwable) {
             ClientSessionRuntime.recordHookErrorSafely("TooltipTranslationHook", t)
             return lines
         } finally {
             reentrancyGuard.set(false)
         }
+    }
+
+    private fun storeTooltipCache(
+        input: List<Component>,
+        output: List<Component>,
+        boundaryId: String,
+        invRev: Long,
+        crowdVer: Long,
+        putRev: Long,
+        hadMiss: Boolean,
+    ) {
+        cachedInputLines = ArrayList(input)
+        cachedOutputLines = output
+        cachedBoundaryId = boundaryId
+        cachedInvalidationRev = invRev
+        cachedCrowdVer = crowdVer
+        cachedPutRev = putRev
+        cachedHadMiss = hadMiss
     }
 
     private fun hasUniformSingleStyle(comp: Component): Boolean {

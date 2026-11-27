@@ -319,10 +319,23 @@ class BoundaryCrowdsourcedStore(
     initialSnapshot: CrowdsourcedGlossarySnapshot? = null,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
 ) {
+    private class CompiledLangPlan(
+        val version: Long,
+        val exactLocked: Map<String, Pair<AnnotationKind, String>>,
+        val lockedMatchers: List<Pair<Regex, Map<String, String>>>,
+        val minLockedLen: Int,
+        val expansionMatchers: List<Pair<Regex, Map<String, String>>>,
+        val minExpansionLen: Int,
+    )
+
     private val lock = Any()
+    private val mutationVersion = java.util.concurrent.atomic.AtomicLong(1L)
+    private val compiledPlanByLang = ConcurrentHashMap<String, CompiledLangPlan>()
     private val entries = ConcurrentHashMap<String, TermEntry>() // "$normTargetLang|$termKey" -> TermEntry
     private val personalBlocked = ConcurrentHashMap.newKeySet<String>()
     private val personalPreferred = ConcurrentHashMap<String, String>() // compositeKey -> candidateId
+
+    fun version(): Long = mutationVersion.get()
 
     init {
         if (initialSnapshot != null) {
@@ -389,6 +402,7 @@ class BoundaryCrowdsourcedStore(
             }
             personalPreferred[ck] = candidate.candidateId
             entries[ck] = entry.copy(updatedAtMs = now)
+            mutationVersion.incrementAndGet()
             return candidate
         }
     }
@@ -420,6 +434,7 @@ class BoundaryCrowdsourcedStore(
                 }
             }
             entries[ck] = entry.copy(updatedAtMs = clockMillis())
+            mutationVersion.incrementAndGet()
             return true
         }
     }
@@ -449,6 +464,7 @@ class BoundaryCrowdsourcedStore(
                 candidate.votes[localPeerId] = VoteDirection.DOWN
                 entries[ck] = entry.copy(updatedAtMs = clockMillis())
             }
+            mutationVersion.incrementAndGet()
             return true
         }
     }
@@ -508,6 +524,7 @@ class BoundaryCrowdsourcedStore(
             }
             if (changed) {
                 entries[ck] = local.copy(updatedAtMs = max(local.updatedAtMs, remoteEntry.updatedAtMs))
+                mutationVersion.incrementAndGet()
             }
         }
         return changed
@@ -530,19 +547,116 @@ class BoundaryCrowdsourcedStore(
         return out
     }
 
+    private fun getOrBuildCompiledPlan(targetLang: String): CompiledLangPlan {
+        val normLang = Languages.normalize(targetLang)
+        val ver = mutationVersion.get()
+        val cached = compiledPlanByLang[normLang]
+        if (cached != null && cached.version == ver) return cached
+
+        val resolved = allResolvedTerms(normLang)
+        val exactLocked = HashMap<String, Pair<AnnotationKind, String>>()
+        val asciiLockedTerms = ArrayList<Pair<String, String>>()
+        val nonAsciiLockedTerms = ArrayList<Pair<String, String>>()
+        val expansionTerms = ArrayList<Pair<String, String>>()
+        var minLockedLen = Int.MAX_VALUE
+        var minExpansionLen = Int.MAX_VALUE
+
+        for (item in resolved) {
+            val st = item.winning.status
+            if (st != ConsensusStatus.PERSONAL_LOCKED && st != ConsensusStatus.CONSENSUS) continue
+            val cand = item.winning.candidate
+            when (cand.kind) {
+                AnnotationKind.KEEP_ORIGINAL -> {
+                    exactLocked[item.termKey] = AnnotationKind.KEEP_ORIGINAL to item.displayTerm
+                    val disp = item.displayTerm
+                    if (disp.length < minLockedLen) minLockedLen = disp.length
+                    if (isAsciiWordToken(disp)) {
+                        asciiLockedTerms.add(disp to disp)
+                    } else {
+                        nonAsciiLockedTerms.add(disp to disp)
+                    }
+                }
+                AnnotationKind.TERM_TRANSLATION -> {
+                    exactLocked[item.termKey] = AnnotationKind.TERM_TRANSLATION to cand.text
+                    val disp = item.displayTerm
+                    if (disp.length < minLockedLen) minLockedLen = disp.length
+                    if (isAsciiWordToken(disp)) {
+                        asciiLockedTerms.add(disp to cand.text)
+                    } else {
+                        nonAsciiLockedTerms.add(disp to cand.text)
+                    }
+                }
+                AnnotationKind.SOURCE_EXPANSION -> {
+                    val disp = item.displayTerm
+                    if (disp.length < minExpansionLen) minExpansionLen = disp.length
+                    expansionTerms.add(disp to cand.text)
+                }
+            }
+        }
+
+        val lockedMatchers = ArrayList<Pair<Regex, Map<String, String>>>()
+        if (asciiLockedTerms.isNotEmpty()) {
+            val sorted = asciiLockedTerms.sortedByDescending { it.first.length }
+            for (chunk in sorted.chunked(32)) {
+                val map = HashMap<String, String>(chunk.size * 2)
+                for ((k, v) in chunk) map[k.lowercase()] = v
+                val alt = chunk.joinToString("|") { Regex.escape(it.first) }
+                lockedMatchers.add(
+                    Regex("""(?<![A-Za-z0-9_§])(?:$alt)(?![A-Za-z0-9_§])""", RegexOption.IGNORE_CASE) to map,
+                )
+            }
+        }
+        if (nonAsciiLockedTerms.isNotEmpty()) {
+            val sorted = nonAsciiLockedTerms.sortedByDescending { it.first.length }
+            for (chunk in sorted.chunked(32)) {
+                val map = HashMap<String, String>(chunk.size * 2)
+                for ((k, v) in chunk) map[k.lowercase()] = v
+                val alt = chunk.joinToString("|") { Regex.escape(it.first) }
+                lockedMatchers.add(Regex("""(?:$alt)""", RegexOption.IGNORE_CASE) to map)
+            }
+        }
+
+        val expansionMatchers = ArrayList<Pair<Regex, Map<String, String>>>()
+        if (expansionTerms.isNotEmpty()) {
+            val sorted = expansionTerms.sortedByDescending { it.first.length }
+            for (chunk in sorted.chunked(32)) {
+                val map = HashMap<String, String>(chunk.size * 2)
+                for ((k, v) in chunk) map[k.lowercase()] = v
+                val alt = chunk.joinToString("|") { Regex.escape(it.first) }
+                expansionMatchers.add(
+                    Regex("""(?<![A-Za-z0-9_])(?:$alt)(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE) to map,
+                )
+            }
+        }
+
+        val plan = CompiledLangPlan(
+            version = ver,
+            exactLocked = exactLocked,
+            lockedMatchers = lockedMatchers,
+            minLockedLen = minLockedLen,
+            expansionMatchers = expansionMatchers,
+            minExpansionLen = minExpansionLen,
+        )
+        compiledPlanByLang[normLang] = plan
+        return plan
+    }
+
+    private fun isAsciiWordToken(term: String): Boolean {
+        if (term.isEmpty()) return false
+        val first = term.first()
+        val last = term.last()
+        return first.code < 128 && last.code < 128 && first.isLetterOrDigit() && last.isLetterOrDigit()
+    }
+
     /**
      * Fast exact-match lookup for `PERSONAL_LOCKED` or `CONSENSUS` terms (0ms render-safe).
      */
     fun findExactLockedTranslation(rawText: String, targetLang: String): Pair<AnnotationKind, String>? {
-        val resolved = resolveTerm(rawText, targetLang) ?: return null
-        val status = resolved.winning.status
-        if (status != ConsensusStatus.PERSONAL_LOCKED && status != ConsensusStatus.CONSENSUS) return null
-        val cand = resolved.winning.candidate
-        return when (cand.kind) {
-            AnnotationKind.KEEP_ORIGINAL -> AnnotationKind.KEEP_ORIGINAL to resolved.displayTerm
-            AnnotationKind.TERM_TRANSLATION -> AnnotationKind.TERM_TRANSLATION to cand.text
-            AnnotationKind.SOURCE_EXPANSION -> null // expansions run pre-translation instead of direct replacement
-        }
+        if (entries.isEmpty()) return null
+        val plan = getOrBuildCompiledPlan(targetLang)
+        if (plan.exactLocked.isEmpty()) return null
+        val termKey = AnnotationSanitizer.canonicalTermKey(rawText)
+        return plan.exactLocked[termKey]
     }
 
     /**
@@ -554,46 +668,27 @@ class BoundaryCrowdsourcedStore(
      */
     fun shieldLockedTerms(text: String, targetLang: String): Pair<String, List<String>> {
         if (entries.isEmpty() || text.isBlank()) return text to emptyList()
-        val lockedTerms = allResolvedTerms(targetLang)
-            .filter {
-                val st = it.winning.status
-                val kind = it.winning.candidate.kind
-                (st == ConsensusStatus.PERSONAL_LOCKED || st == ConsensusStatus.CONSENSUS) &&
-                    (kind == AnnotationKind.TERM_TRANSLATION || kind == AnnotationKind.KEEP_ORIGINAL)
-            }
-            .sortedByDescending { it.displayTerm.length }
-        if (lockedTerms.isEmpty()) return text to emptyList()
+        val plan = getOrBuildCompiledPlan(targetLang)
+        if (plan.lockedMatchers.isEmpty() || text.length < plan.minLockedLen) return text to emptyList()
 
-        val replacements = ArrayList<String>()
+        var replacements: ArrayList<String>? = null
         var working = text
-        for (term in lockedTerms) {
-            val escaped = Regex.escape(term.displayTerm)
-            val isAsciiWord = term.displayTerm.first().code < 128 && term.displayTerm.last().code < 128 &&
-                term.displayTerm.first().isLetterOrDigit() && term.displayTerm.last().isLetterOrDigit()
-            val pattern = if (isAsciiWord) {
-                Regex("""(?<![A-Za-z0-9_§])$escaped(?![A-Za-z0-9_§])""", RegexOption.IGNORE_CASE)
-            } else {
-                Regex(escaped, RegexOption.IGNORE_CASE)
-            }
-            if (pattern.containsMatchIn(working)) {
-                val targetValue = when (term.winning.candidate.kind) {
-                    AnnotationKind.KEEP_ORIGINAL -> term.displayTerm
-                    AnnotationKind.TERM_TRANSLATION -> term.winning.candidate.text
-                    AnnotationKind.SOURCE_EXPANSION -> continue
+        for ((pattern, lookup) in plan.lockedMatchers) {
+            if (!pattern.containsMatchIn(working)) continue
+            working = pattern.replace(working) { match ->
+                val targetValue = lookup[match.value.lowercase()] ?: return@replace match.value
+                val list = replacements ?: ArrayList<String>(4).also { replacements = it }
+                val existingSlot = list.indexOf(targetValue)
+                val slot = if (existingSlot >= 0) {
+                    existingSlot
+                } else {
+                    list.add(targetValue)
+                    list.lastIndex
                 }
-                working = pattern.replace(working) {
-                    val existingSlot = replacements.indexOf(targetValue)
-                    val slot = if (existingSlot >= 0) {
-                        existingSlot
-                    } else {
-                        replacements.add(targetValue)
-                        replacements.lastIndex
-                    }
-                    "§G${slot}§"
-                }
+                "§G${slot}§"
             }
         }
-        return working to replacements
+        return working to (replacements ?: emptyList())
     }
 
     fun restoreLockedTerms(translated: String, shieldedReplacements: List<String>): String {
@@ -640,20 +735,14 @@ class BoundaryCrowdsourcedStore(
      */
     fun applySourceExpansions(text: String, targetLang: String): String {
         if (entries.isEmpty() || text.isBlank()) return text
-        val expansions = allResolvedTerms(targetLang)
-            .filter {
-                it.winning.candidate.kind == AnnotationKind.SOURCE_EXPANSION &&
-                    (it.winning.status == ConsensusStatus.PERSONAL_LOCKED || it.winning.status == ConsensusStatus.CONSENSUS)
-            }
-            .sortedByDescending { it.displayTerm.length }
-        if (expansions.isEmpty()) return text
+        val plan = getOrBuildCompiledPlan(targetLang)
+        if (plan.expansionMatchers.isEmpty() || text.length < plan.minExpansionLen) return text
 
         var working = text
-        for (exp in expansions) {
-            val escaped = Regex.escape(exp.displayTerm)
-            val pattern = Regex("""(?<![A-Za-z0-9_])$escaped(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE)
-            if (pattern.containsMatchIn(working)) {
-                working = pattern.replace(working, Regex.escapeReplacement(exp.winning.candidate.text))
+        for ((pattern, lookup) in plan.expansionMatchers) {
+            if (!pattern.containsMatchIn(working)) continue
+            working = pattern.replace(working) { match ->
+                lookup[match.value.lowercase()] ?: match.value
             }
         }
         return working

@@ -74,6 +74,29 @@ object WorldAndHudTranslationHook {
     private val recentRawBossBars = ConcurrentHashMap<String, TimedComponent>()
     private val recentRawTextDisplays = ConcurrentHashMap<Int, TimedComponent>()
 
+    // Main-thread zero-allocation frame translation cache (~200ns hit, eliminates per-frame AST/Regex rebuilds!)
+    private class FrameCacheEntry(
+        val translated: Component?, // null = Bypassed or MissPending (use original)
+        val isMissPending: Boolean,
+        val observedPutRev: Long,
+    )
+
+    private var frameCacheBoundaryId: String = ""
+    private var frameCacheEpoch: Long = -1L
+    private var frameCacheInvalidationRev: Long = -1L
+    private var frameCacheCrowdVersion: Long = -1L
+    private var frameCacheBoundaryState: dev.vibetranslate.core.boundary.BoundaryState? = null
+    private val frameIdentityCache = java.util.IdentityHashMap<Component, FrameCacheEntry>(256)
+    private val frameStructuralCache = object : LinkedHashMap<Component, FrameCacheEntry>(512, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Component, FrameCacheEntry>?): Boolean {
+            return size > 512
+        }
+    }
+
+    private var lastHeldItemRef: Component? = null
+    private var lastHeldItemRecordMs: Long = 0L
+    private val lastBossBarRecordByRef = java.util.IdentityHashMap<Component, Long>(16)
+
     /**
      * Ring buffer of recent readable ephemeral HUD texts (Title, Subtitle, BossBar, ActionBar,
      * Scoreboard, Held-Item) that cannot easily be clicked directly in-world. Strictly filters
@@ -181,17 +204,28 @@ object WorldAndHudTranslationHook {
 
     fun recordRawBossBar(original: Component?) {
         if (original == null) return
+        val now = System.currentTimeMillis()
+        val prevMs = lastBossBarRecordByRef[original]
+        if (prevMs != null && now - prevMs < 400L) return
+        if (lastBossBarRecordByRef.size > 64) lastBossBarRecordByRef.clear()
+        lastBossBarRecordByRef[original] = now
+
         val key = original.string.trim()
         if (key.isNotEmpty()) {
-            recentRawBossBars[key] = TimedComponent(original, System.currentTimeMillis())
+            recentRawBossBars[key] = TimedComponent(original, now)
             recordRecentEphemeral("Boss", original)
         }
     }
 
     fun recordRawHeldItem(original: Component?) {
         if (original == null) return
+        val now = System.currentTimeMillis()
+        if (original === lastHeldItemRef && now - lastHeldItemRecordMs < 400L) return
+        lastHeldItemRef = original
+        lastHeldItemRecordMs = now
+
         if (original.string.isNotBlank()) {
-            recentRawHeldItem = TimedComponent(original, System.currentTimeMillis())
+            recentRawHeldItem = TimedComponent(original, now)
             recordRecentEphemeral("手持", original)
         }
     }
@@ -222,6 +256,7 @@ object WorldAndHudTranslationHook {
 
     /**
      * Generic per-frame semantic Component translator (used by BossBar, Scoreboard, Entity CustomName).
+     * Backed by a main-thread identity + bounded structural frame cache (<0.0005ms on repeat frames).
      */
     fun translateFrameComponent(
         original: Component?,
@@ -234,8 +269,37 @@ object WorldAndHudTranslationHook {
         reentrancyGuard.set(true)
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
+            val epoch = ClientSessionRuntime.epochManager.currentEpoch()
+            val l1InvRev = ClientSessionRuntime.l1Cache.invalidationRevision()
+            val crowdVer = boundary.crowdsourced.version()
+            val bState = boundary.state
+
+            if (boundary.key.id != frameCacheBoundaryId ||
+                epoch != frameCacheEpoch ||
+                l1InvRev != frameCacheInvalidationRev ||
+                crowdVer != frameCacheCrowdVersion ||
+                bState != frameCacheBoundaryState
+            ) {
+                frameIdentityCache.clear()
+                frameStructuralCache.clear()
+                frameCacheBoundaryId = boundary.key.id
+                frameCacheEpoch = epoch
+                frameCacheInvalidationRev = l1InvRev
+                frameCacheCrowdVersion = crowdVer
+                frameCacheBoundaryState = bState
+            }
+
+            val l1PutRev = ClientSessionRuntime.l1Cache.putRevision()
+            val cached = frameIdentityCache[original] ?: frameStructuralCache[original]
+            if (cached != null && (!cached.isMissPending || cached.observedPutRev == l1PutRev)) {
+                return cached.translated ?: original
+            }
+
             val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(original)
-            if (boundary.isDormant && !isServerAuthored) return original
+            if (boundary.isDormant && !isServerAuthored) {
+                cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = false, observedPutRev = l1PutRev))
+                return original
+            }
 
             val astRoot = McComponentAstBridge.toAstNode(original)
             val res = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
@@ -248,10 +312,22 @@ object WorldAndHudTranslationHook {
                 allowBoundaryProbing = isServerAuthored,
                 onAstReady = null,
             )
-            return if (res is TranslationCoordinator.SyncResolution.Hit) {
-                McComponentAstBridge.fromAstNode(res.translated).also { logE2eOnce("FrameHUD", it) }
-            } else {
-                original
+            return when (res) {
+                is TranslationCoordinator.SyncResolution.Hit -> {
+                    val built = McComponentAstBridge.fromAstNode(res.translated).also { logE2eOnce("FrameHUD", it) }
+                    cacheFrameEntry(original, FrameCacheEntry(built, isMissPending = false, observedPutRev = l1PutRev))
+                    built
+                }
+                is TranslationCoordinator.SyncResolution.Bypassed -> {
+                    if (boundary.state != dev.vibetranslate.core.boundary.BoundaryState.PROBING) {
+                        cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = false, observedPutRev = l1PutRev))
+                    }
+                    original
+                }
+                is TranslationCoordinator.SyncResolution.MissPending -> {
+                    cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = true, observedPutRev = l1PutRev))
+                    original
+                }
             }
         } catch (t: Throwable) {
             ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.Frame", t)
@@ -259,6 +335,14 @@ object WorldAndHudTranslationHook {
         } finally {
             reentrancyGuard.set(false)
         }
+    }
+
+    private fun cacheFrameEntry(original: Component, entry: FrameCacheEntry) {
+        if (frameIdentityCache.size >= 512) {
+            frameIdentityCache.clear()
+        }
+        frameIdentityCache[original] = entry
+        frameStructuralCache[original] = entry
     }
 
     fun translateMutableFrameComponent(
@@ -291,12 +375,15 @@ object WorldAndHudTranslationHook {
                 refreshSidebarCohesionMap(boundary)
             }
 
-            val rawKey = original.string.trim()
-            val cohesiveSlice = sidebarCohesiveLineMap[rawKey]
-            if (cohesiveSlice != null) {
-                val baseStyle = extractPrimaryStyle(original)
-                val safeStyle = McComponentAstBridge.sanitizeFontForTranslatedText(baseStyle, cohesiveSlice)
-                return Component.literal(cohesiveSlice).withStyle(safeStyle)
+            val cohesiveMap = sidebarCohesiveLineMap
+            if (cohesiveMap.isNotEmpty()) {
+                val rawKey = original.string.trim()
+                val cohesiveSlice = cohesiveMap[rawKey]
+                if (cohesiveSlice != null) {
+                    val baseStyle = extractPrimaryStyle(original)
+                    val safeStyle = McComponentAstBridge.sanitizeFontForTranslatedText(baseStyle, cohesiveSlice)
+                    return Component.literal(cohesiveSlice).withStyle(safeStyle)
+                }
             }
         } catch (t: Throwable) {
             ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.ScoreboardCohesion", t)

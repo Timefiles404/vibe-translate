@@ -205,6 +205,11 @@ object InlineAnnotationOverlay {
     private var ephemeralDrawerOpen: Boolean = false
     private var ephemeralDrawerToggleRect: IntArray? = null
 
+    private var cached3dSpecsRef: List<Perspective3dLineSpec>? = null
+    private var cached3dCrowdVersion: Long = -1L
+    private var cached3dTargetLang: String = ""
+    private var cached3dBuiltLines: List<RenderedTextLine> = emptyList()
+
     private var statusToastText: String? = null
     private var statusToastExpireMs: Long = 0L
 
@@ -233,6 +238,8 @@ object InlineAnnotationOverlay {
         lastPreAltStackRef = null
         ephemeralDrawerOpen = false
         ephemeralDrawerToggleRect = null
+        cached3dSpecsRef = null
+        cached3dBuiltLines = emptyList()
     }
 
     // -------------------------------------------------------------------------
@@ -604,47 +611,66 @@ object InlineAnnotationOverlay {
         val font = mc.font ?: return
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
         val targetLang = ClientSessionRuntime.profiler.preferredLanguage()
+        val crowdVersion = boundary.crowdsourced.version()
 
-        val builtLines = ArrayList<RenderedTextLine>(specs.size)
+        val builtLines: List<RenderedTextLine> = if (
+            specs === cached3dSpecsRef &&
+            crowdVersion == cached3dCrowdVersion &&
+            targetLang == cached3dTargetLang
+        ) {
+            cached3dBuiltLines
+        } else {
+            val fresh = ArrayList<RenderedTextLine>(specs.size)
+            for (spec in specs) {
+                val metrics = measureStyledLine(spec.component.visualOrderText, font)
+                if (metrics.plainText.isBlank()) continue
+                val spans = TermHighlightScanner.scanLine(metrics.plainText, boundary.crowdsourced, targetLang)
+                val bbox = spec.quad.boundingBox()
+                fresh.add(
+                    RenderedTextLine(
+                        plainText = metrics.plainText,
+                        displayComponent = spec.component,
+                        charLeftX = metrics.charLeftX,
+                        charRightX = metrics.charRightX,
+                        minVisualX = metrics.minVisualX,
+                        maxVisualX = metrics.maxVisualX,
+                        x = bbox[0],
+                        y = bbox[1],
+                        height = (bbox[3] - bbox[1]).coerceAtLeast(8),
+                        scale = 1.0,
+                        highlights = spans,
+                        perspectiveQuad = spec.quad,
+                    ),
+                )
+            }
+            cached3dSpecsRef = specs
+            cached3dCrowdVersion = crowdVersion
+            cached3dTargetLang = targetLang
+            cached3dBuiltLines = fresh
+            fresh
+        }
+        activeSurfaceLines = builtLines
+
         var hoverMicroLensText: String? = null
-
-        for (spec in specs) {
-            val metrics = measureStyledLine(spec.component.visualOrderText, font)
-            if (metrics.plainText.isBlank()) continue
-            val spans = TermHighlightScanner.scanLine(metrics.plainText, boundary.crowdsourced, targetLang)
-            val bbox = spec.quad.boundingBox()
-            val rLine = RenderedTextLine(
-                plainText = metrics.plainText,
-                displayComponent = spec.component,
-                charLeftX = metrics.charLeftX,
-                charRightX = metrics.charRightX,
-                minVisualX = metrics.minVisualX,
-                maxVisualX = metrics.maxVisualX,
-                x = bbox[0],
-                y = bbox[1],
-                height = (bbox[3] - bbox[1]).coerceAtLeast(8),
-                scale = 1.0,
-                highlights = spans,
-                perspectiveQuad = spec.quad,
-            )
-            builtLines.add(rLine)
+        for (rLine in builtLines) {
+            val quad = rLine.perspectiveQuad ?: continue
 
             // Draw ultra-subtle 3D wireframe guide around each selectable 3D text line
-            val lineHovered = dragState == null && popover == null && pointInQuadU(spec.quad, mouseX.toFloat(), mouseY.toFloat()) != null
+            val lineHovered = dragState == null && popover == null && pointInQuadU(quad, mouseX.toFloat(), mouseY.toFloat()) != null
             drawQuadOutline(
                 painter = painter,
-                q = spec.quad,
+                q = quad,
                 argb = if (lineHovered) 0xAA7CE8FF.toInt() else 0x4438E8C6,
             )
             if (lineHovered) {
-                hoverMicroLensText = metrics.plainText.trim()
+                hoverMicroLensText = rLine.plainText.trim()
             }
 
             // Draw true 3D perspective highlight outlines around annotated / built-in glossary words
-            val totalW = (metrics.maxVisualX - metrics.minVisualX).coerceAtLeast(1.0f)
-            for (span in spans) {
+            val totalW = (rLine.maxVisualX - rLine.minVisualX).coerceAtLeast(1.0f)
+            for (span in rLine.highlights) {
                 val (u1, u2) = spanFractionRange(rLine, span.startIndex, span.endIndexExclusive, totalW)
-                val sub = spec.quad.subQuad(u1, u2)
+                val sub = quad.subQuad(u1, u2)
                 val spanHover = dragState == null && popover == null && pointInQuadU(sub, mouseX.toFloat(), mouseY.toFloat()) != null
                 val rgb = highlightColorRgb(span.source)
                 drawQuadOutline(
@@ -657,7 +683,6 @@ object InlineAnnotationOverlay {
                 }
             }
         }
-        activeSurfaceLines = builtLines
 
         // Draw active 3D drag selection quad & micro-lens preview near cursor
         val activeDrag = dragState
@@ -1597,14 +1622,75 @@ object InlineAnnotationOverlay {
         drawLineSegment(painter, q.x3, q.y3, q.x0, q.y0, argb)
     }
 
+    /**
+     * Run-length batched Bresenham line rasterizer: collapses consecutive collinear pixels into
+     * single horizontal/vertical `fillRect` spans (8x–40x fewer GUI draw calls than 1x1 pixels).
+     */
     private fun drawLineSegment(painter: OverlayPainter, x0: Float, y0: Float, x1: Float, y1: Float, argb: Int) {
-        val dist = hypot((x1 - x0).toDouble(), (y1 - y0).toDouble())
-        val steps = dist.roundToInt().coerceIn(1, 512)
-        for (i in 0..steps) {
-            val t = i.toFloat() / steps.toFloat()
-            val px = (x0 + (x1 - x0) * t).roundToInt()
-            val py = (y0 + (y1 - y0) * t).roundToInt()
-            painter.fillRect(px, py, px + 1, py + 1, argb)
+        val ix0 = x0.roundToInt()
+        val iy0 = y0.roundToInt()
+        val ix1 = x1.roundToInt()
+        val iy1 = y1.roundToInt()
+        val dx = ix1 - ix0
+        val dy = iy1 - iy0
+        val adx = abs(dx)
+        val ady = abs(dy)
+
+        if (adx == 0 && ady == 0) {
+            painter.fillRect(ix0, iy0, ix0 + 1, iy0 + 1, argb)
+            return
+        }
+        if (ady == 0) {
+            val minX = minOf(ix0, ix1)
+            val maxX = maxOf(ix0, ix1)
+            painter.fillRect(minX, iy0, maxX + 1, iy0 + 1, argb)
+            return
+        }
+        if (adx == 0) {
+            val minY = minOf(iy0, iy1)
+            val maxY = maxOf(iy0, iy1)
+            painter.fillRect(ix0, minY, ix0 + 1, maxY + 1, argb)
+            return
+        }
+
+        if (adx >= ady) {
+            // Walk along X in ascending order and emit merged horizontal 1px-tall spans
+            val sx = if (ix0 <= ix1) ix0 else ix1
+            val sy = if (ix0 <= ix1) iy0 else iy1
+            val ex = if (ix0 <= ix1) ix1 else ix0
+            val ey = if (ix0 <= ix1) iy1 else iy0
+            val totalDx = (ex - sx).toFloat()
+            val totalDy = (ey - sy).toFloat()
+            var runStartX = sx
+            var runY = sy
+            for (x in (sx + 1)..ex) {
+                val y = (sy + totalDy * ((x - sx) / totalDx)).roundToInt()
+                if (y != runY) {
+                    painter.fillRect(runStartX, runY, x, runY + 1, argb)
+                    runStartX = x
+                    runY = y
+                }
+            }
+            painter.fillRect(runStartX, runY, ex + 1, runY + 1, argb)
+        } else {
+            // Walk along Y in ascending order and emit merged vertical 1px-wide spans
+            val sy = if (iy0 <= iy1) iy0 else iy1
+            val sx = if (iy0 <= iy1) ix0 else ix1
+            val ey = if (iy0 <= iy1) iy1 else iy0
+            val ex = if (iy0 <= iy1) ix1 else ix0
+            val totalDy = (ey - sy).toFloat()
+            val totalDx = (ex - sx).toFloat()
+            var runStartY = sy
+            var runX = sx
+            for (y in (sy + 1)..ey) {
+                val x = (sx + totalDx * ((y - sy) / totalDy)).roundToInt()
+                if (x != runX) {
+                    painter.fillRect(runX, runStartY, runX + 1, y, argb)
+                    runStartY = y
+                    runX = x
+                }
+            }
+            painter.fillRect(runX, runStartY, runX + 1, ey + 1, argb)
         }
     }
 

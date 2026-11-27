@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.InputConstants
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.hook.InboundChatHook
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook
+import dev.vibetranslate.common.runtime.ClientSessionRuntime
 import dev.vibetranslate.core.pipeline.FancyFontNormalizer
 import kotlin.math.cos
 import kotlin.math.sin
@@ -14,6 +15,7 @@ import net.minecraft.client.gui.Font
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
 import net.minecraft.world.entity.player.Player
+import net.minecraft.world.level.block.entity.HangingSignBlockEntity
 import net.minecraft.world.level.block.entity.SignBlockEntity
 import net.minecraft.world.level.block.state.properties.BlockStateProperties
 import org.joml.Quaternionf
@@ -52,6 +54,7 @@ object HudAltInspectController {
     private var suppressUntilAltRelease: Boolean = false
 
     fun onClientTick() {
+        ClientSessionRuntime.onClientTickSync()
         val mc = Minecraft.getInstance() ?: return
         if (mc.level == null) {
             resetState()
@@ -449,11 +452,10 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
             if (anyAdded) objectsFound++
         }
 
-        // 2. 3D Signs & Hanging Signs (exact angled wooden board plane!)
+        // 2. 3D Signs & Hanging Signs (exact vanilla SignRenderer / HangingSignRenderer plane!)
         val centerChunkX = player.blockPosition().x shr 4
         val centerChunkZ = player.blockPosition().z shr 4
         val chunkSource = level.chunkSource
-        val signPixelScale = 1.0f / 96.0f // Minecraft SignRenderer exact scale
 
         for (cx in (centerChunkX - 2)..(centerChunkX + 2)) {
             for (cz in (centerChunkZ - 2)..(centerChunkZ + 2)) {
@@ -478,22 +480,28 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
                     val rawMessages = signText.getMessages(false)
                     if (rawMessages.none { FancyFontNormalizer.containsTranslatableLetter(it.string) }) continue
 
-                    val (boardCenter, rightAxis, upAxis) = computeSignPlane(be, isFront) ?: continue
+                    val plane = computeSignPlane(be, isFront) ?: continue
+                    val signPixelScale = plane.pixelScale
+                    val lineHeight = be.textLineHeight.toFloat()
+                    // Vanilla AbstractSignRenderer: y_font = lineIdx * lineHeight - (4 * lineHeight / 2)
+                    // Glyphs occupy [y_font, y_font + 8]; world +up is -y_font.
+                    val halfTotalH = 2.0f * lineHeight
                     var anyAdded = false
                     rawMessages.forEachIndexed { lineIdx, lineComp ->
                         if (!FancyFontNormalizer.containsTranslatableLetter(lineComp.string)) return@forEachIndexed
                         val lineW = font.width(lineComp).coerceAtLeast(6).toFloat()
                         val halfW = (lineW * 0.5f + 1.5f) * signPixelScale
-                        val lineCenterY = (1.5f - lineIdx) * 10.0f * signPixelScale
-                        val halfH = 4.6f * signPixelScale
+                        val fontTop = lineIdx * lineHeight - halfTotalH
+                        val topB = (-fontTop + 0.5f) * signPixelScale
+                        val botB = (-(fontTop + 8.5f)) * signPixelScale
                         val quad = projectWorldQuad(
-                            center = boardCenter,
-                            rightAxis = rightAxis,
-                            upAxis = upAxis,
+                            center = plane.center,
+                            rightAxis = plane.right,
+                            upAxis = plane.up,
                             leftB = -halfW,
                             rightB = halfW,
-                            topB = lineCenterY + halfH,
-                            botB = lineCenterY - halfH,
+                            topB = topB,
+                            botB = botB,
                         )
                         if (quad != null) {
                             out.add(InlineAnnotationOverlay.Perspective3dLineSpec(lineComp, quad))
@@ -509,40 +517,77 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
         return out
     }
 
+    private data class SignPlaneGeometry(
+        val center: Vector3f,
+        val right: Vector3f,
+        val up: Vector3f,
+        val pixelScale: Float,
+    )
+
     /**
-     * Computes exact world-space `(boardCenter, rightAxis, upAxis)` lying flush on the sign's visible face.
+     * Computes exact vanilla `SignRenderer` / `HangingSignRenderer` world-space text origin,
+     * basis axes, and pixel-to-block scale lying flush on the sign's visible face.
+     *
+     * Vanilla constants verified from Minecraft bytecode:
+     * - Standing Sign: translate(0.5, 0.5, 0.5) + TEXT_OFFSET(0, +0.33333334, +0.046666667), scale = 0.015625 * 0.6666667
+     * - Wall Sign:     translate(0.5, 0.5, 0.5) + wall(0, -0.3125, -0.4375) + TEXT_OFFSET(0, +0.33333334, +0.046666667)
+     * - Hanging Sign:  translate(0.5, 0.9375, 0.5) + (0, -0.3125, 0) + TEXT_OFFSET(0, -0.32, +0.073), scale = 0.015625 * 0.9
      */
-    private fun computeSignPlane(be: SignBlockEntity, isFront: Boolean): Triple<Vector3f, Vector3f, Vector3f>? {
+    private fun computeSignPlane(be: SignBlockEntity, isFront: Boolean): SignPlaneGeometry? {
         val pos = be.blockPos
         val state = be.blockState
         val up = Vector3f(0f, 1f, 0f)
+        val isHanging = be is HangingSignBlockEntity
 
+        if (isHanging) {
+            val frontNormal = when {
+                state.hasProperty(BlockStateProperties.HORIZONTAL_FACING) -> {
+                    val facing = state.getValue(BlockStateProperties.HORIZONTAL_FACING)
+                    Vector3f(facing.stepX.toFloat(), 0f, facing.stepZ.toFloat())
+                }
+                state.hasProperty(BlockStateProperties.ROTATION_16) -> {
+                    val rot16 = state.getValue(BlockStateProperties.ROTATION_16)
+                    val angleRad = rot16 * (Math.PI * 2.0 / 16.0)
+                    Vector3f((-sin(angleRad)).toFloat(), 0f, cos(angleRad).toFloat())
+                }
+                else -> return null
+            }
+            val faceNormal = if (isFront) Vector3f(frontNormal) else Vector3f(frontNormal).negate()
+            val right = Vector3f(up).cross(faceNormal)
+            val center = Vector3f(
+                pos.x + 0.5f + faceNormal.x * 0.073f,
+                pos.y + 0.305f, // 0.9375 - 0.3125 - 0.32
+                pos.z + 0.5f + faceNormal.z * 0.073f,
+            )
+            return SignPlaneGeometry(center, right, up, 0.015625f * 0.9f)
+        }
+
+        val regularScale = 0.015625f * (2.0f / 3.0f) // exact 1/96 block per font pixel
         return when {
             state.hasProperty(BlockStateProperties.HORIZONTAL_FACING) -> {
                 val facing = state.getValue(BlockStateProperties.HORIZONTAL_FACING)
                 val frontNormal = Vector3f(facing.stepX.toFloat(), 0f, facing.stepZ.toFloat())
                 val faceNormal = if (isFront) Vector3f(frontNormal) else Vector3f(frontNormal).negate()
                 val right = Vector3f(up).cross(faceNormal)
-                // Wall sign sits against the back block edge (offset ~0.41 toward wall)
                 val center = Vector3f(
-                    pos.x + 0.5f - frontNormal.x * 0.41f + faceNormal.x * 0.045f,
-                    pos.y + 0.51f,
-                    pos.z + 0.5f - frontNormal.z * 0.41f + faceNormal.z * 0.045f,
+                    pos.x + 0.5f - frontNormal.x * 0.4375f + faceNormal.x * 0.046666667f,
+                    pos.y + 0.52083334f, // 0.5 - 0.3125 + 0.33333334
+                    pos.z + 0.5f - frontNormal.z * 0.4375f + faceNormal.z * 0.046666667f,
                 )
-                Triple(center, right, up)
+                SignPlaneGeometry(center, right, up, regularScale)
             }
             state.hasProperty(BlockStateProperties.ROTATION_16) -> {
                 val rot16 = state.getValue(BlockStateProperties.ROTATION_16)
                 val angleRad = rot16 * (Math.PI * 2.0 / 16.0)
                 val frontNormal = Vector3f((-sin(angleRad)).toFloat(), 0f, cos(angleRad).toFloat())
-                val faceNormal = if (isFront) frontNormal else Vector3f(frontNormal).negate()
+                val faceNormal = if (isFront) Vector3f(frontNormal) else Vector3f(frontNormal).negate()
                 val right = Vector3f(up).cross(faceNormal)
                 val center = Vector3f(
-                    pos.x + 0.5f + faceNormal.x * 0.045f,
-                    pos.y + 0.78f,
-                    pos.z + 0.5f + faceNormal.z * 0.045f,
+                    pos.x + 0.5f + faceNormal.x * 0.046666667f,
+                    pos.y + 0.83333334f, // 0.5 + 0.33333334
+                    pos.z + 0.5f + faceNormal.z * 0.046666667f,
                 )
-                Triple(center, right, up)
+                SignPlaneGeometry(center, right, up, regularScale)
             }
             else -> null
         }

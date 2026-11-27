@@ -169,6 +169,12 @@ class TranslationCoordinator(
     private val onBoundaryTransition: ((BoundaryKey, BoundaryState, String) -> Unit)? = null,
     private val diagnostics: DiagnosticsRecorder? = null,
 ) {
+    companion object {
+        private val AST_MARKER_REGEX = Regex("""⟦\d+⟧""")
+        private val LEADING_AST_MARKER_REGEX = Regex("""^(⟦\d+⟧)""")
+        private val TOKEN_STRIP_REGEX = Regex("""⟦\d+⟧|§[PCMG]\d+§|§[0-9a-fk-orxA-FK-ORX]""")
+    }
+
     sealed interface SyncResolution<out T> {
         data class Bypassed<T>(val original: T) : SyncResolution<T>
         data class Hit<T>(val translated: T) : SyncResolution<T>
@@ -248,7 +254,7 @@ class TranslationCoordinator(
             diagnostics?.recordL1Hit()
             return SyncResolution.Hit(locked)
         }
-        val cleanForExactCrowd = guardDecision.maskedText.replace(Regex("""⟦\d+⟧"""), "").trim()
+        val cleanForExactCrowd = AST_MARKER_REGEX.replace(guardDecision.maskedText, "").trim()
         boundary.crowdsourced.findExactLockedTranslation(cleanForExactCrowd, targetLang)?.let { (kind, value) ->
             return when (kind) {
                 AnnotationKind.KEEP_ORIGINAL -> {
@@ -258,8 +264,8 @@ class TranslationCoordinator(
                 AnnotationKind.TERM_TRANSLATION -> {
                     diagnostics?.recordL1Hit()
                     // Preserve leading AST marker if present (e.g. "⟦0⟧Fixate" -> "⟦0⟧凝视")
-                    val prefixMarker = Regex("""^(⟦\d+⟧)""").find(guardDecision.maskedText)?.value.orEmpty()
-                    val markerCount = Regex("""⟦\d+⟧""").findAll(guardDecision.maskedText).count()
+                    val prefixMarker = LEADING_AST_MARKER_REGEX.find(guardDecision.maskedText)?.value.orEmpty()
+                    val markerCount = AST_MARKER_REGEX.findAll(guardDecision.maskedText).count()
                     if (markerCount <= 1) {
                         SyncResolution.Hit(prefixMarker + value)
                     } else {
@@ -271,15 +277,13 @@ class TranslationCoordinator(
         }
 
         // 4.5 Deterministic §G0§ shielding for PERSONAL_LOCKED & CONSENSUS crowdsourced terms:
-        // guarantees 100% adherence across ALL providers (Bilibili/Edge/Google/MyMemory) with zero L2 race!
+        // guarantees 100% adherence across ALL providers (including prompt-less Edge/Google/MyMemory) with zero L2 race!
         val (glossaryMaskedText, shieldedGlossaryTerms) = boundary.crowdsourced.shieldLockedTerms(
             guardDecision.maskedText,
             targetLang,
         )
         if (shieldedGlossaryTerms.isNotEmpty()) {
-            val remainingOutsideTokens = glossaryMaskedText
-                .replace(Regex("""⟦\d+⟧|§[PCMG]\d+§|§[0-9a-fk-orxA-FK-ORX]"""), "")
-                .trim()
+            val remainingOutsideTokens = TOKEN_STRIP_REGEX.replace(glossaryMaskedText, "").trim()
             if (remainingOutsideTokens.isEmpty() || !FancyFontNormalizer.containsTranslatableLetter(remainingOutsideTokens)) {
                 diagnostics?.recordL1Hit()
                 val restoredGlossary = boundary.crowdsourced.restoreLockedTerms(glossaryMaskedText, shieldedGlossaryTerms)

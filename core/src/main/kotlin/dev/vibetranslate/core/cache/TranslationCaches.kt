@@ -11,6 +11,7 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -33,11 +34,17 @@ class L1TranslationCache(
     }
 
     private val lock = Any()
+    private val putRev = AtomicLong(0L)
+    private val invalidationRev = AtomicLong(0L)
     private val map = object : LinkedHashMap<TranslationCacheKey, String>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TranslationCacheKey, String>?): Boolean {
             return size > maxEntries
         }
     }
+
+    fun putRevision(): Long = putRev.get()
+
+    fun invalidationRevision(): Long = invalidationRev.get()
 
     fun get(key: TranslationCacheKey): String? = synchronized(lock) {
         map[key]
@@ -47,17 +54,21 @@ class L1TranslationCache(
         synchronized(lock) {
             map[key] = translation
         }
+        putRev.incrementAndGet()
     }
 
     fun invalidateBoundary(boundaryKey: BoundaryKey) {
+        var removed = false
         synchronized(lock) {
             val iterator = map.entries.iterator()
             while (iterator.hasNext()) {
                 if (iterator.next().key.boundaryKey == boundaryKey) {
                     iterator.remove()
+                    removed = true
                 }
             }
         }
+        if (removed) invalidationRev.incrementAndGet()
     }
 
     fun invalidateMatchingTerm(boundaryKey: BoundaryKey, term: String): Int {
@@ -76,12 +87,16 @@ class L1TranslationCache(
                 }
             }
         }
+        if (removed > 0) invalidationRev.incrementAndGet()
         return removed
     }
 
     fun size(): Int = synchronized(lock) { map.size }
 
-    fun clear() = synchronized(lock) { map.clear() }
+    fun clear() {
+        synchronized(lock) { map.clear() }
+        invalidationRev.incrementAndGet()
+    }
 }
 
 /**

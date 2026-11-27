@@ -17,6 +17,7 @@ object ClientLanguageHook {
 
     private val dynamicOverrides = ConcurrentHashMap<String, String>(2048)
     private val skippedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val pendingKeys = ConcurrentHashMap.newKeySet<String>()
     private val reentrancyGuard = ThreadLocal.withInitial { false }
 
     private val ignoredKeyPrefixes = listOf(
@@ -31,9 +32,9 @@ object ClientLanguageHook {
         if (key.isNullOrEmpty() || resolvedValue.isNullOrEmpty()) return resolvedValue
         if (reentrancyGuard.get()) return resolvedValue
 
-        // Fast O(1) hit for already-translated modpack keys
+        // Fast O(1) hit for already-translated, skipped, or currently in-flight modpack keys
         dynamicOverrides[key]?.let { return it }
-        if (skippedKeys.contains(key)) return resolvedValue
+        if (skippedKeys.contains(key) || pendingKeys.contains(key)) return resolvedValue
 
         // Ignore raw unresolved translation keys (where value == key, e.g. missing resource entry)
         if (resolvedValue == key) return resolvedValue
@@ -64,16 +65,26 @@ object ClientLanguageHook {
                     rawText = resolvedValue,
                     importance = TextImportance.STANDARD_UI,
                     onTranslatedReady = { translated ->
+                        pendingKeys.remove(key)
                         dynamicOverrides[key] = translated
                     },
                 )
             ) {
                 is TranslationCoordinator.SyncResolution.Hit -> {
+                    pendingKeys.remove(key)
                     dynamicOverrides[key] = res.translated
                     res.translated
                 }
-                is TranslationCoordinator.SyncResolution.Bypassed -> resolvedValue
-                is TranslationCoordinator.SyncResolution.MissPending -> resolvedValue
+                is TranslationCoordinator.SyncResolution.Bypassed -> {
+                    if (packBoundary.state == dev.vibetranslate.core.boundary.BoundaryState.ACTIVE) {
+                        skippedKeys.add(key)
+                    }
+                    resolvedValue
+                }
+                is TranslationCoordinator.SyncResolution.MissPending -> {
+                    pendingKeys.add(key)
+                    resolvedValue
+                }
             }
         } catch (t: Throwable) {
             ClientSessionRuntime.recordHookErrorSafely("ClientLanguageHook", t)
@@ -86,5 +97,6 @@ object ClientLanguageHook {
     fun clearDynamicOverrides() {
         dynamicOverrides.clear()
         skippedKeys.clear()
+        pendingKeys.clear()
     }
 }

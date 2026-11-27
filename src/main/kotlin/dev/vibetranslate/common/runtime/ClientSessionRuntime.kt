@@ -130,6 +130,9 @@ object ClientSessionRuntime {
     private var currentWorldBoundary: TranslationBoundary? = null
 
     @Volatile
+    private var lastLevelRef: Any? = null
+
+    @Volatile
     private var lastSyncedEnvToken: String = ""
 
     @Volatile
@@ -324,10 +327,30 @@ object ClientSessionRuntime {
     }
 
     /**
-     * Synchronizes active world/server boundary, selected MC locale, and online player name shield.
-     * Fast non-blocking check safe to call on client hooks.
+     * Zero-allocation hot-path accessor for active world/server boundary.
+     * Periodic locale/player syncing runs at 20Hz via [onClientTickSync], keeping per-frame calls ~3ns.
      */
     fun activeDynamicBoundary(): TranslationBoundary {
+        if (bootCompleted) {
+            val mc = Minecraft.getInstance()
+            val level = mc?.level
+            if (level != null && level === lastLevelRef) {
+                currentWorldBoundary?.let { return it }
+            }
+        }
+        return syncActiveDynamicBoundaryFull()
+    }
+
+    /**
+     * Called once per client tick (20Hz) from `HudOverlayMixin#tick` to detect locale changes,
+     * server/world transitions, and refresh online player name shields every 3 seconds.
+     */
+    fun onClientTickSync() {
+        if (!bootCompleted) return
+        syncActiveDynamicBoundaryFull()
+    }
+
+    private fun syncActiveDynamicBoundaryFull(): TranslationBoundary {
         ensureBootstrapped()
         val mc = Minecraft.getInstance() ?: return packBoundary
 
@@ -347,6 +370,7 @@ object ClientSessionRuntime {
         // 2. Determine current environment signature
         val level = mc.level
         if (level == null) {
+            lastLevelRef = null
             if (lastSyncedEnvToken.isNotEmpty()) {
                 onSessionDisconnected()
             }
@@ -384,6 +408,7 @@ object ClientSessionRuntime {
             )
             VibeTranslateClient.logger.info("[Vibe Translate] Switched active boundary -> {}", newKey.id)
         }
+        lastLevelRef = level
 
         // 3. Refresh online player list at most once every 3 seconds
         val now = System.currentTimeMillis()

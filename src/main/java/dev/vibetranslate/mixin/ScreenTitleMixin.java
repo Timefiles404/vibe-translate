@@ -4,6 +4,7 @@ import dev.vibetranslate.common.bridge.PlatformInputBridge;
 import dev.vibetranslate.common.hook.ScreenTitleSyncAccess;
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook;
 import dev.vibetranslate.core.model.TextImportance;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import org.spongepowered.asm.mixin.Final;
@@ -45,6 +46,7 @@ public abstract class ScreenTitleMixin implements ScreenTitleSyncAccess {
 
     @Inject(method = "getTitle", at = @At("RETURN"), cancellable = true)
     private void vibetranslate$onGetTitle(CallbackInfoReturnable<Component> cir) {
+        if (!Minecraft.getInstance().isSameThread()) return;
         Component current = this.vibetranslate$rawOriginalTitle != null
                 ? this.vibetranslate$rawOriginalTitle
                 : cir.getReturnValue();

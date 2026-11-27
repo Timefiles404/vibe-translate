@@ -30,8 +30,14 @@ class DoNotTranslateGuard {
         LEADERBOARD_OR_USERNAME,
     }
 
+    private class CompiledPlayerMatchers(
+        val sortedNames: List<String>,
+        val minLength: Int,
+        val patterns: List<Regex>,
+    )
+
     @Volatile
-    private var sortedOnlinePlayers: List<String> = emptyList()
+    private var compiledPlayers: CompiledPlayerMatchers = CompiledPlayerMatchers(emptyList(), Int.MAX_VALUE, emptyList())
 
     private val legacyFormattingRegex = Regex("""§[0-9a-fk-orxA-FK-ORX]""")
     private val astMarkerRegex = Regex("""⟦\d+⟧""")
@@ -84,13 +90,44 @@ class DoNotTranslateGuard {
     )
 
     fun updateOnlinePlayers(playerNames: Collection<String>) {
-        sortedOnlinePlayers = playerNames
+        val sorted = playerNames
             .asSequence()
             .map { it.trim() }
             .filter { it.length >= 3 }
             .distinctBy { it.lowercase() }
             .sortedByDescending { it.length }
             .toList()
+        if (sorted == compiledPlayers.sortedNames) return
+
+        if (sorted.isEmpty()) {
+            compiledPlayers = CompiledPlayerMatchers(emptyList(), Int.MAX_VALUE, emptyList())
+            return
+        }
+
+        val asciiNames = ArrayList<String>(sorted.size)
+        val nonAsciiNames = ArrayList<String>()
+        var minLen = Int.MAX_VALUE
+        for (name in sorted) {
+            if (name.length < minLen) minLen = name.length
+            if (name.all { it.code < 128 && (it.isLetterOrDigit() || it == '_') }) {
+                asciiNames.add(name)
+            } else {
+                nonAsciiNames.add(name)
+            }
+        }
+
+        // Pre-compile into chunked alternation regexes ONCE when the online player list changes
+        // (eliminates hundreds of Pattern.compile() calls per render frame on busy multiplayer servers).
+        val patterns = ArrayList<Regex>()
+        for (chunk in asciiNames.chunked(48)) {
+            val alt = chunk.joinToString("|") { Regex.escape(it) }
+            patterns.add(Regex("""(?<![A-Za-z0-9_])(?:$alt)(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE))
+        }
+        for (chunk in nonAsciiNames.chunked(32)) {
+            val alt = chunk.joinToString("|") { Regex.escape(it) }
+            patterns.add(Regex("""(?:$alt)""", RegexOption.IGNORE_CASE))
+        }
+        compiledPlayers = CompiledPlayerMatchers(sorted, minLen, patterns)
     }
 
     fun inspect(rawText: String): GuardDecision {
@@ -181,34 +218,27 @@ class DoNotTranslateGuard {
     }
 
     fun shieldOnlinePlayers(input: String): Pair<String, List<String>> {
-        val players = sortedOnlinePlayers
-        if (players.isEmpty() || input.isEmpty()) return input to emptyList()
+        val compiled = compiledPlayers
+        if (compiled.patterns.isEmpty() || input.length < compiled.minLength) return input to emptyList()
 
-        val captured = mutableListOf<String>()
+        var captured: MutableList<String>? = null
         var working = input
 
-        for (candidate in players) {
-            val escaped = Regex.escape(candidate)
-            val pattern = if (candidate.all { it.code < 128 && (it.isLetterOrDigit() || it == '_') }) {
-                Regex("""(?<![A-Za-z0-9_])$escaped(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE)
-            } else {
-                Regex(escaped, RegexOption.IGNORE_CASE)
-            }
-
-            if (pattern.containsMatchIn(working)) {
-                working = pattern.replace(working) { match ->
-                    val existingIndex = captured.indexOfFirst { it == match.value }
-                    val slot = if (existingIndex >= 0) {
-                        existingIndex
-                    } else {
-                        captured.add(match.value)
-                        captured.lastIndex
-                    }
-                    "§P${slot}§"
+        for (pattern in compiled.patterns) {
+            if (!pattern.containsMatchIn(working)) continue
+            working = pattern.replace(working) { match ->
+                val list = captured ?: ArrayList<String>(4).also { captured = it }
+                val existingIndex = list.indexOfFirst { it == match.value }
+                val slot = if (existingIndex >= 0) {
+                    existingIndex
+                } else {
+                    list.add(match.value)
+                    list.lastIndex
                 }
+                "§P${slot}§"
             }
         }
-        return working to captured
+        return working to (captured ?: emptyList())
     }
 
     fun restorePlayers(translated: String, shieldedPlayers: List<String>): String {
