@@ -98,9 +98,9 @@ class BilibiliIndexTranslateProvider(
             append(srcName)
             append(" into ")
             append(tgtName)
-            append(". Preserve every ⟦0⟧, ⟦1⟧, {0}, and §P0§ placeholder verbatim.")
+            append(". Preserve every ⟦0⟧, ⟦1⟧, {0}, §P0§, and §C0§ placeholder verbatim.")
             if (glossaryHints.isNotEmpty()) {
-                append(" Follow these Minecraft/gamer slang glossary mappings strictly: ")
+                append(" Follow these Minecraft/gamer slang rules strictly: ")
                 append(glossaryHints.entries.take(12).joinToString("; ") { "${it.key} -> ${it.value}" })
                 append(".")
             }

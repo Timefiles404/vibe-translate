@@ -2,6 +2,7 @@ package dev.vibetranslate.mixin;
 
 import dev.vibetranslate.common.hook.HudOverlayMutator;
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook;
+import dev.vibetranslate.core.model.TextImportance;
 import java.util.Objects;
 //? if >=26.2 {
 import net.minecraft.client.gui.Hud;
@@ -10,11 +11,13 @@ import net.minecraft.client.gui.Hud;
 /*import net.minecraft.client.gui.Gui;
 *///?}
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.ItemStack;
 import org.jetbrains.annotations.NotNull;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 //? if >=26.2 {
 @Mixin(Hud.class)
@@ -68,4 +71,46 @@ public abstract class HudOverlayMixin implements HudOverlayMutator {
     private Component vibetranslate$onSetSubtitle(Component subtitle) {
         return WorldAndHudTranslationHook.INSTANCE.onHudSetSubtitle(this, subtitle);
     }
+
+    /**
+     * Translates the held item's name displayed above the hotbar (`lastToolHighlight.getHoverName()`)
+     * strictly during HUD rendering without touching `ItemStack#getHoverName()` for Anvil/NBT logic.
+     */
+    //? if >=26.2 {
+    @Redirect(
+            method = "extractSelectedItemName",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/item/ItemStack;getHoverName()Lnet/minecraft/network/chat/Component;"
+            ),
+            require = 0
+    )
+    private Component vibetranslate$redirectHeldItemNameModern(ItemStack stack) {
+        Component original = stack.getHoverName();
+        Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
+                original,
+                TextImportance.STANDARD_UI
+        );
+        return translated != null ? translated : original;
+    }
+    //?}
+
+    //? if <26.2 {
+    /*@Redirect(
+            method = "renderSelectedItemName",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/item/ItemStack;getHoverName()Lnet/minecraft/network/chat/Component;"
+            ),
+            require = 0
+    )
+    private Component vibetranslate$redirectHeldItemNameLegacy(ItemStack stack) {
+        Component original = stack.getHoverName();
+        Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
+                original,
+                TextImportance.STANDARD_UI
+        );
+        return translated != null ? translated : original;
+    }
+    *///?}
 }

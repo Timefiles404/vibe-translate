@@ -3,12 +3,19 @@ package dev.vibetranslate.core.pipeline
 import dev.vibetranslate.core.model.Languages
 
 /**
- * Curated multiplayer Minecraft & gamer slang glossary supporting both `en -> zh` and `zh -> en`.
+ * Two-Layer Hybrid Gamer Slang & Minecraft Terminology Engine:
  *
- * Uses strict ASCII word-boundary matching so short abbreviations like `br`, `ty`, `tf`, `mb`, `rn`
- * never falsely match substrings inside ordinary words (e.g. `bread`, `city`, `outfit`, `zombie`).
- * Matched entries are injected directly into LLM system prompts (Bilibili Index-Translate 9B/2B,
- * OpenRouter :free) alongside per-boundary custom terminology.
+ * **Layer 1 — Safe Unambiguous Abbreviation Expansion (`expandUnambiguousAbbreviations`)**:
+ * Expands high-certainty English internet/chat abbreviations (`yk -> you know`, `ty -> thank you`,
+ * `tf -> what the heck`, `wdym -> what do you mean`, `brb -> be right back`, etc.) BEFORE remote
+ * translation. Because expansion stays in the source language, it improves translation fluency across
+ * **ALL target languages** (zh/ja/ko/ru/es...) and **ALL providers** (including prompt-less Edge/Google/MyMemory).
+ *
+ * **Layer 2 — Contextual Disambiguation + MC Terminology Glossary (`matchHints`)**:
+ * Ambiguous abbreviations (`uk`, `br`, `op`, `dc`, `cap`, `bet`, `alt`, `mod`, `cd`) are NEVER blindly
+ * string-replaced (preventing `"UK server"` from turning into `"you know server"`). Instead, concise
+ * disambiguation hints and MC game terminology (`BedWars`, `Nether`, `Relic`, `Delver`, etc.) are
+ * injected into LLM System Prompts (Bilibili Index-Translate 9B/2B, OpenRouter :free).
  */
 object GamerSlangGlossary {
 
@@ -18,112 +25,146 @@ object GamerSlangGlossary {
         val target: String,
     )
 
-    private val EN_TO_ZH_ENTRIES: LinkedHashMap<String, String> = linkedMapOf(
-        // Greetings, gratitude & apologies
-        "ty" to "谢谢",
-        "tyty" to "非常感谢",
-        "tysm" to "非常感谢",
-        "tyvm" to "非常感谢",
-        "thx" to "谢谢",
-        "tnx" to "谢谢",
-        "yw" to "不客气",
-        "np" to "没事/不客气",
-        "wb" to "欢迎回来",
-        "wbb" to "欢迎回来",
-        "wbbb" to "欢迎回来",
-        "wbbbb" to "欢迎回来",
-        "brb" to "马上回来",
-        "br" to "稍等/兄弟(按语境)",
-        "bro" to "兄弟/老哥",
-        "bruh" to "老兄/无语",
-        "mb" to "我的锅",
-        "sry" to "抱歉",
-        "pls" to "请/拜托",
-        "plz" to "请/拜托",
-        // Reactions & conversational slang
-        "tf" to "什么鬼/搞什么",
-        "wtf" to "什么鬼/卧槽",
-        "wth" to "搞什么鬼",
-        "omg" to "天呐/卧槽",
-        "omfg" to "卧槽",
-        "idk" to "不知道",
-        "idc" to "无所谓",
-        "nvm" to "算了/当我没说",
-        "tbh" to "说实话",
-        "ngl" to "说真的/不吹不黑",
-        "imo" to "我觉得",
-        "imho" to "依我看",
-        "btw" to "顺便一提",
-        "fyi" to "顺带说一下",
-        "rn" to "现在",
-        "fr" to "真的/确实",
-        "frfr" to "真的确实",
-        "no cap" to "不吹不黑/说真的",
-        "wdym" to "你什么意思",
-        "wyd" to "你在干嘛",
-        "wya" to "你在哪",
-        "smh" to "无语",
-        "ikr" to "可不是嘛",
-        "ik" to "我知道",
-        "ic" to "懂了",
-        "jk" to "开玩笑的",
-        "irl" to "现实中",
-        "fs" to "肯定/必须的",
-        "lmao" to "笑死",
-        "lmfao" to "笑死我了",
-        "lol" to "哈哈/笑死",
-        "rofl" to "笑翻了",
-        "oof" to "惨/寄了",
-        "rip" to "寄了/一路走好",
-        "sus" to "可疑/不对劲",
-        "cooked" to "完了/寄了",
-        "goated" to "太强了/神了",
-        "based" to "太硬核了/很懂",
-        "skill issue" to "菜就多练",
-        "clutch" to "极限翻盘",
-        "carry" to "带飞",
-        "ez" to "轻松拿下",
-        // Social & trade
-        "dm" to "私信",
-        "pm" to "私信",
-        "vc" to "语音",
-        "dc" to "掉线/Discord",
-        "afk" to "挂机",
-        "wtb" to "求购",
-        "wts" to "出售",
-        "wtt" to "求换",
-        "lfg" to "求组队",
-        "lfp" to "求组队",
-        "alt" to "小号",
-        "grief" to "恶意破坏",
-        "griefer" to "熊孩子/恶意破坏者",
-        // Gameplay & Minecraft terms
-        "gg" to "GG",
-        "ggwp" to "打得好(GGWP)",
-        "wp" to "打得好",
-        "gl" to "祝好运",
-        "glhf" to "祝好运玩得开心",
-        "tp" to "传送",
-        "tpa" to "请求传送",
-        "op" to "超模/管理员",
-        "nerf" to "削弱",
-        "buff" to "加强/增益",
+    private val PROTECTED_TOKEN_REGEX = Regex("""⟦\d+⟧|§[PCM]\d+§|\{\d+\}|§[0-9a-fk-orxA-FK-ORX]""")
+
+    /**
+     * Layer 1: Unambiguous English chat abbreviations safe to expand in-place before sending to any translator.
+     */
+    private val UNAMBIGUOUS_EN_EXPANSIONS: LinkedHashMap<String, String> = linkedMapOf(
+        "yk" to "you know",
+        "ykwim" to "you know what I mean",
+        "ty" to "thank you",
+        "tyty" to "thank you very much",
+        "tysm" to "thank you so much",
+        "tyvm" to "thank you very much",
+        "thx" to "thanks",
+        "tnx" to "thanks",
+        "yw" to "you're welcome",
+        "np" to "no problem",
+        "wb" to "welcome back",
+        "wbb" to "welcome back",
+        "wbbb" to "welcome back",
+        "wbbbb" to "welcome back",
+        "brb" to "be right back",
+        "gtg" to "got to go",
+        "g2g" to "got to go",
+        "ttyl" to "talk to you later",
+        "omw" to "on my way",
+        "lmk" to "let me know",
+        "hmu" to "hit me up",
+        "idk" to "I don't know",
+        "idc" to "I don't care",
+        "idgaf" to "I don't care at all",
+        "nvm" to "never mind",
+        "tbh" to "to be honest",
+        "ngl" to "not gonna lie",
+        "imo" to "in my opinion",
+        "imho" to "in my humble opinion",
+        "btw" to "by the way",
+        "fyi" to "for your information",
+        "wdym" to "what do you mean",
+        "wyd" to "what are you doing",
+        "wya" to "where are you at",
+        "smh" to "shaking my head",
+        "ikr" to "I know right",
+        "ik" to "I know",
+        "ic" to "I see",
+        "sry" to "sorry",
+        "pls" to "please",
+        "plz" to "please",
+        "rn" to "right now",
+        "fr" to "for real",
+        "frfr" to "for real",
+        "fs" to "for sure",
+        "jk" to "just kidding",
+        "irl" to "in real life",
+        "tf" to "what the heck",
+        "wtf" to "what the heck",
+        "wth" to "what the heck",
+        "omg" to "oh my god",
+        "omfg" to "oh my god",
+        "lmao" to "laughing my head off",
+        "lmfao" to "laughing my head off",
+        "rofl" to "rolling on the floor laughing",
+        "prolly" to "probably",
+        "dunno" to "don't know",
+        "bc" to "because",
+        "cuz" to "because",
+        "tho" to "though",
+        "thru" to "through",
+        "abt" to "about",
+        "wtb" to "want to buy",
+        "wts" to "want to sell",
+        "wtt" to "want to trade",
+        "lfg" to "looking for group",
+        "lfp" to "looking for party",
+        "afk" to "away from keyboard",
+        "glhf" to "good luck have fun",
+        "ggwp" to "good game well played",
+        "tpa" to "teleport request",
+        "vc" to "voice chat",
+        "dm" to "direct message",
+        "pm" to "private message",
+    )
+
+    private val expansionWordRegex = Regex(
+        """(?<![A-Za-z0-9_])(${UNAMBIGUOUS_EN_EXPANSIONS.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }})(?![A-Za-z0-9_])""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Layer 2A: Ambiguous slang/abbreviations resolved contextually by LLM via English disambiguation hints
+     * (language-agnostic — works regardless of whether target language is zh, ja, ko, es, etc.).
+     */
+    private val AMBIGUOUS_EN_DISAMBIGUATION: LinkedHashMap<String, String> = linkedMapOf(
+        "uk" to "\"you know\" in casual chat, or \"United Kingdom\" when referring to region/server/ping",
+        "br" to "\"be right back\" or \"bro\" in casual chat, or \"Brazil\" / \"Battle Royale\" by context",
+        "bro" to "friendly \"bro / buddy\" (兄弟/老哥)",
+        "bruh" to "exasperated \"bro / seriously?\" (老兄/无语)",
+        "mb" to "\"my bad / my fault\" in chat",
+        "op" to "\"overpowered\" for items/skills, or \"server operator/admin\" for players",
+        "dc" to "\"disconnected\" in gameplay, or \"Discord\" when talking about chat/voice",
+        "cap" to "\"lie / bluff\" in slang (\"no cap\" = \"for real\"), or \"limit/hat\" literally",
+        "bet" to "\"alright / deal / sounds good\" in casual reply, or \"wager\" literally",
+        "alt" to "\"alternate account (小号)\" in multiplayer, or \"Alt key\" for controls",
+        "cd" to "\"cooldown\" for abilities/skills",
+        "gg" to "keep as \"GG\" (good game)",
+        "wp" to "\"well played\"",
+        "ez" to "\"easy win\"",
+        "oof" to "playful \"ouch / rip\"",
+        "rip" to "\"rest in peace / doomed\"",
+        "sus" to "\"suspicious\"",
+        "cooked" to "\"doomed / finished\" in slang, or literal \"cooked\" for food",
+        "goated" to "\"legendary / amazingly good\"",
+        "based" to "\"cool / respectable opinion\"",
+        "skill issue" to "playful gamer taunt meaning \"lack of skill\"",
+        "clutch" to "\"amazing last-second comeback\"",
+        "carry" to "\"carry the team\"",
+        "ping" to "\"network latency\"",
+        "lag" to "\"network lag / stutter\"",
+        "lagging" to "\"experiencing lag\"",
+    )
+
+    /**
+     * Layer 2B: Minecraft / RPG domain terminology locked for Simplified Chinese consistency.
+     */
+    private val EN_TO_ZH_MC_TERMS: LinkedHashMap<String, String> = linkedMapOf(
         "aggro" to "仇恨",
         "aoe" to "范围伤害(AOE)",
-        "cd" to "冷却(CD)",
         "dps" to "输出(DPS)",
-        "rng" to "随机掉落/看脸",
-        "meta" to "版本答案",
-        "grind" to "刷/肝",
+        "rng" to "随机概率/看脸",
+        "meta" to "版本强势玩法",
+        "nerf" to "削弱",
+        "buff" to "加强/增益",
+        "grief" to "恶意破坏",
+        "griefer" to "熊孩子/恶意破坏者",
+        "grind" to "刷/肝材料",
         "loot" to "战利品",
         "mob" to "怪物",
         "mobs" to "怪物",
         "spawn" to "出生点/刷新",
         "lobby" to "大厅",
         "hub" to "主大厅",
-        "ping" to "延迟",
-        "lag" to "卡顿",
-        "lagging" to "好卡",
         "relic" to "遗物",
         "quest" to "任务",
         "guild" to "公会",
@@ -137,13 +178,13 @@ object GamerSlangGlossary {
         "delver" to "探窟家",
     )
 
-    private val ZH_TO_EN_ENTRIES: LinkedHashMap<String, String> = linkedMapOf(
+    private val ZH_TO_EN_MC_TERMS: LinkedHashMap<String, String> = linkedMapOf(
         "下界" to "Nether",
         "末地" to "The End",
         "附魔" to "enchant",
         "挂机" to "AFK",
         "带飞" to "carry",
-        "我的锅" to "mb",
+        "我的锅" to "my bad (mb)",
         "欢迎回来" to "wb",
         "马上回来" to "brb",
         "熊孩子" to "griefer",
@@ -163,17 +204,57 @@ object GamerSlangGlossary {
         "探窟家" to "Delver",
     )
 
-    private val enToZhRules: List<GlossaryRule> = EN_TO_ZH_ENTRIES.map { (src, tgt) ->
-        val pattern = Regex("""(?<![A-Za-z0-9_])${Regex.escape(src)}(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE)
-        GlossaryRule(src, pattern, tgt)
+    private val ambiguousEnRules: List<GlossaryRule> = AMBIGUOUS_EN_DISAMBIGUATION.map { (src, hint) ->
+        GlossaryRule(src, Regex("""(?<![A-Za-z0-9_])${Regex.escape(src)}(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE), hint)
     }
 
-    private val zhToEnRules: List<GlossaryRule> = ZH_TO_EN_ENTRIES.map { (src, tgt) ->
+    private val enToZhMcRules: List<GlossaryRule> = EN_TO_ZH_MC_TERMS.map { (src, tgt) ->
+        GlossaryRule(src, Regex("""(?<![A-Za-z0-9_])${Regex.escape(src)}(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE), tgt)
+    }
+
+    private val zhToEnMcRules: List<GlossaryRule> = ZH_TO_EN_MC_TERMS.map { (src, tgt) ->
         GlossaryRule(src, Regex(Regex.escape(src)), tgt)
     }
 
     /**
-     * Extracts matching terminology/slang hints for the given [texts] and `(sourceLang, targetLang)` pair.
+     * Layer 1: Safely expands unambiguous English chat abbreviations inside [text] while keeping
+     * all protected AST/placeholder/formatting tokens (`⟦i⟧`, `§Pi§`, `§Ci§`, `§Mi§`, `{i}`, `§x`) intact.
+     */
+    fun expandUnambiguousAbbreviations(text: String, sourceLang: String): String {
+        if (text.isEmpty() || !Languages.normalize(sourceLang).startsWith("en")) return text
+
+        // Split around protected tokens so we NEVER alter tokens like `§P0§`, `§C0§`, `⟦0⟧`, `§a`
+        val out = StringBuilder(text.length + 16)
+        var lastIdx = 0
+        for (tok in PROTECTED_TOKEN_REGEX.findAll(text)) {
+            if (tok.range.first > lastIdx) {
+                out.append(expandPlainSegment(text.substring(lastIdx, tok.range.first)))
+            }
+            out.append(tok.value)
+            lastIdx = tok.range.last + 1
+        }
+        if (lastIdx < text.length) {
+            out.append(expandPlainSegment(text.substring(lastIdx)))
+        }
+        return out.toString()
+    }
+
+    private fun expandPlainSegment(segment: String): String {
+        if (segment.isBlank()) return segment
+        return expansionWordRegex.replace(segment) { match ->
+            val raw = match.value
+            val expanded = UNAMBIGUOUS_EN_EXPANSIONS[raw.lowercase()] ?: return@replace raw
+            // Preserve leading capitalization if the user capitalized the first letter (e.g. "Ty" -> "Thank you")
+            if (raw[0].isUpperCase() && raw.drop(1).all { !it.isUpperCase() }) {
+                expanded.replaceFirstChar { it.uppercaseChar() }
+            } else {
+                expanded
+            }
+        }
+    }
+
+    /**
+     * Layer 2: Extracts matching contextual disambiguation & MC terminology hints for LLM System Prompts.
      * Per-boundary [boundaryHints] take priority over built-in defaults.
      */
     fun matchHints(
@@ -194,18 +275,33 @@ object GamerSlangGlossary {
 
         val normSrc = Languages.normalize(sourceLang)
         val normTgt = Languages.normalize(targetLang)
-        val rules = when {
-            normSrc.startsWith("en") && normTgt.startsWith("zh") -> enToZhRules
-            normSrc.startsWith("zh") && normTgt.startsWith("en") -> zhToEnRules
-            else -> emptyList()
-        }
 
-        for (rule in rules) {
-            if (merged.size >= maxEntries) break
-            if (!merged.containsKey(rule.key) && rule.regex.containsMatchIn(combined)) {
-                merged[rule.key] = rule.target
+        if (normSrc.startsWith("en")) {
+            // Language-agnostic ambiguous slang disambiguation hints (works for ALL target languages!)
+            for (rule in ambiguousEnRules) {
+                if (merged.size >= maxEntries) return merged
+                if (!merged.containsKey(rule.key) && rule.regex.containsMatchIn(combined)) {
+                    merged[rule.key] = rule.target
+                }
+            }
+            // Simplified/Traditional Chinese MC terminology locks
+            if (normTgt.startsWith("zh")) {
+                for (rule in enToZhMcRules) {
+                    if (merged.size >= maxEntries) return merged
+                    if (!merged.containsKey(rule.key) && rule.regex.containsMatchIn(combined)) {
+                        merged[rule.key] = rule.target
+                    }
+                }
+            }
+        } else if (normSrc.startsWith("zh") && normTgt.startsWith("en")) {
+            for (rule in zhToEnMcRules) {
+                if (merged.size >= maxEntries) return merged
+                if (!merged.containsKey(rule.key) && rule.regex.containsMatchIn(combined)) {
+                    merged[rule.key] = rule.target
+                }
             }
         }
+
         return merged
     }
 }

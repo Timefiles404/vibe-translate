@@ -271,7 +271,7 @@ class TranslationCoordinator(
         l1Cache.get(cacheKey)?.let { cachedTemplateTranslation ->
             diagnostics?.recordL1Hit()
             val withArgs = TemplateNormalizer.restore(cachedTemplateTranslation, normalized.arguments)
-            val fullyRestored = guard.restorePlayers(withArgs, guardDecision.shieldedPlayers)
+            val fullyRestored = guard.restoreAll(withArgs, guardDecision.shieldedPlayers, guardDecision.shieldedCommands)
             return SyncResolution.Hit(fullyRestored)
         }
         diagnostics?.recordL1Miss()
@@ -282,7 +282,9 @@ class TranslationCoordinator(
             { translatedTemplate ->
                 if (epochManager.isCallbackValid(capturedEpoch, boundary.key)) {
                     val withArgs = TemplateNormalizer.restore(translatedTemplate, normalized.arguments)
-                    onTranslatedReady(guard.restorePlayers(withArgs, guardDecision.shieldedPlayers))
+                    onTranslatedReady(
+                        guard.restoreAll(withArgs, guardDecision.shieldedPlayers, guardDecision.shieldedCommands),
+                    )
                 }
             }
         } else {
@@ -384,9 +386,12 @@ class TranslationCoordinator(
             return
         }
 
-        val boundaryHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalizedTemplate))
+        // Layer 1: Expand unambiguous chat abbreviations (yk -> you know, ty -> thank you, tf -> what the heck)
+        // before hitting remote translators so ALL engines (Bilibili/Edge/Google) and ALL target languages benefit!
+        val expandedTemplate = GamerSlangGlossary.expandUnambiguousAbbreviations(normalizedTemplate, cacheKey.sourceLang)
+        val boundaryHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalizedTemplate, expandedTemplate))
         val glossaryHints = GamerSlangGlossary.matchHints(
-            texts = listOf(normalizedTemplate),
+            texts = listOf(normalizedTemplate, expandedTemplate),
             sourceLang = cacheKey.sourceLang,
             targetLang = cacheKey.targetLang,
             boundaryHints = boundaryHints,
@@ -396,7 +401,7 @@ class TranslationCoordinator(
                 boundaryKey = boundary.key,
                 sourceLang = cacheKey.sourceLang,
                 targetLang = cacheKey.targetLang,
-                normalizedTemplate = normalizedTemplate,
+                normalizedTemplate = expandedTemplate,
                 archetype = boundary.archetype,
                 vibeTone = VibeTone.CASUAL_GAMER,
                 glossaryHints = glossaryHints,

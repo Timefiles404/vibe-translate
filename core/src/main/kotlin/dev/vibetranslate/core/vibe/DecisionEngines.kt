@@ -37,7 +37,7 @@ class LocalHeuristicDecisionEngine(
         "bedwars", "skywars", "skyblock", "lobby", "kills", "coins", "winstreak", "spectator", "kit",
     )
 
-    private val placeholderRegex = Regex("""⟦\d+⟧|\{\d+\}|§P\d+§""")
+    private val placeholderRegex = Regex("""⟦\d+⟧|\{\d+\}|§[PCM]\d+§""")
 
     override suspend fun evaluateOutbound(ctx: OutboundContext): OutboundDecision {
         val trimmed = ctx.draft.trim()

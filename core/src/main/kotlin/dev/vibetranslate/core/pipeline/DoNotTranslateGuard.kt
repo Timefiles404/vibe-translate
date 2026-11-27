@@ -13,6 +13,7 @@ class DoNotTranslateGuard {
         data class Proceed(
             val maskedText: String,
             val shieldedPlayers: List<String>,
+            val shieldedCommands: List<String> = emptyList(),
         ) : GuardDecision
     }
 
@@ -58,7 +59,7 @@ class DoNotTranslateGuard {
         """^(?:[A-Za-z0-9]|\[[A-Za-z0-9_+ -]{1,12}])$""",
     )
     private val playerPlaceholderOnlyRegex = Regex(
-        """^(?:§P\d+§|\[[^\]]{1,16}]|\s|[.,!?:;\[\]()<>-])*$""",
+        """^(?:§[PC]\d+§|\[[^\]]{1,16}]|\s|[.,!?:;\[\]()<>-])*$""",
     )
     // Matches Hypixel / RPG hologram leaderboard rows:
     // e.g. "NightHeartless [MEOW]", "1. TheFirstOracle [RISING✪] - 42,100", "[MVP+] CoalOne", "#3 hokky0930 [200JP] 1,240"
@@ -74,6 +75,11 @@ class DoNotTranslateGuard {
         """^\[[^\]]{1,16}]\s+[A-Za-z0-9_]{3,16}$""",
     )
     private val singleMcUsernameCandidateRegex = Regex("""^[A-Za-z0-9_]{3,16}$""")
+    // Matches inline Minecraft slash commands inside prose (e.g. "Type /lobby to return", "Use §e/spawn§r",
+    // "⟦0⟧Type ⟦1⟧/hub⟦2⟧!"), strictly avoiding URLs (`https://a.com/lobby`), fractions (`10/20`), and `yes/no`.
+    private val inlineSlashCommandRegex = Regex(
+        """(?<=^|[\s⟦⟧(\[{\"'`]|§[0-9a-fk-orxA-FK-ORX])(/[a-zA-Z][a-zA-Z0-9_:-]{0,28})(?![A-Za-z0-9_/])""",
+    )
 
     fun updateOnlinePlayers(playerNames: Collection<String>) {
         sortedOnlinePlayers = playerNames
@@ -118,13 +124,57 @@ class DoNotTranslateGuard {
             return GuardDecision.Skip(SkipReason.LEADERBOARD_OR_USERNAME)
         }
 
-        val (masked, players) = shieldOnlinePlayers(rawText)
+        val (cmdMasked, commands) = shieldInlineCommands(rawText)
+        val (masked, players) = shieldOnlinePlayers(cmdMasked)
         val maskedStripped = stripFormattingAndAst(masked)
-        if (players.isNotEmpty() && playerPlaceholderOnlyRegex.matches(maskedStripped)) {
+        if ((players.isNotEmpty() || commands.isNotEmpty()) && playerPlaceholderOnlyRegex.matches(maskedStripped)) {
             return GuardDecision.Skip(SkipReason.ONLY_PLAYER_NAMES)
         }
 
-        return GuardDecision.Proceed(maskedText = masked, shieldedPlayers = players)
+        return GuardDecision.Proceed(
+            maskedText = masked,
+            shieldedPlayers = players,
+            shieldedCommands = commands,
+        )
+    }
+
+    /**
+     * Shields inline slash commands (e.g. `/lobby`, `/spawn`, `/party`) as immutable `§C0§` tokens
+     * so translators NEVER turn `"Type /lobby"` into `"输入 /大厅"`.
+     */
+    fun shieldInlineCommands(input: String): Pair<String, List<String>> {
+        if (!input.contains('/')) return input to emptyList()
+        val captured = mutableListOf<String>()
+        val masked = inlineSlashCommandRegex.replace(input) { match ->
+            val cmd = match.groupValues[1]
+            val existingIdx = captured.indexOf(cmd)
+            val slot = if (existingIdx >= 0) {
+                existingIdx
+            } else {
+                captured.add(cmd)
+                captured.lastIndex
+            }
+            "§C${slot}§"
+        }
+        return masked to captured
+    }
+
+    fun restoreInlineCommands(translated: String, shieldedCommands: List<String>): String {
+        if (shieldedCommands.isEmpty()) return translated
+        var result = translated
+        shieldedCommands.forEachIndexed { index, originalCmd ->
+            result = result.replace("§C${index}§", originalCmd)
+        }
+        return result
+    }
+
+    fun restoreAll(
+        translated: String,
+        shieldedPlayers: List<String>,
+        shieldedCommands: List<String>,
+    ): String {
+        val withPlayers = restorePlayers(translated, shieldedPlayers)
+        return restoreInlineCommands(withPlayers, shieldedCommands)
     }
 
     fun shieldOnlinePlayers(input: String): Pair<String, List<String>> {
