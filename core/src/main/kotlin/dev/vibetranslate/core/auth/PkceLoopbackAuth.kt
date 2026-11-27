@@ -235,6 +235,14 @@ class LoopbackPkceAuthenticator(
                 params["code_challenge"] = pkce.codeChallenge
                 params["code_challenge_method"] = "S256"
             }
+            TokenExchangeStyle.TOKENDANCE_JSON_PKCE -> {
+                val callbackWithState = "$redirectUri?state=${urlEncode(pkce.state)}"
+                params["callback_url"] = callbackWithState
+                params["code_challenge"] = pkce.codeChallenge
+                params["code_challenge_method"] = "S256"
+                config.appUrl?.takeIf { it.isNotBlank() }?.let { params["app_url"] = it }
+                config.keyName?.takeIf { it.isNotBlank() }?.let { params["key_name"] = it }
+            }
             TokenExchangeStyle.OAUTH2_FORM_PKCE -> {
                 params["response_type"] = "code"
                 params["client_id"] = config.clientId.orEmpty()
@@ -300,7 +308,9 @@ class LoopbackPkceAuthenticator(
         codeVerifier: String,
     ): AuthOutcome {
         val requestSpec = when (config.exchangeStyle) {
-            TokenExchangeStyle.OPENROUTER_JSON_PKCE -> {
+            TokenExchangeStyle.OPENROUTER_JSON_PKCE,
+            TokenExchangeStyle.TOKENDANCE_JSON_PKCE,
+            -> {
                 val jsonBody = buildJsonObject {
                     put("code", code)
                     put("code_verifier", codeVerifier)

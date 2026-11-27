@@ -49,11 +49,11 @@
 
 ---
 
-## 3. 后续可选打磨项与外部前置事项（Post-v0.1 Roadmap）
+## 3. 后续可选打磨项（Post-v0.1 Roadmap）
 
-1. **填入 TokenDance 正式 OAuth `client_id`（唯一外部前置项）**：
-   * [AuthEndpoints.kt](./core/src/main/kotlin/dev/vibetranslate/core/auth/AuthEndpoints.kt) 中的 `LoopbackPkceAuthenticator`、`JevDecisionEngine`（`bocha-jev-v1`）与 `AuthenticatedLlmTranslateProvider` 已全部开发并单测完毕（OpenRouter PKCE 与免登录 Bilibili `Index-Translate-9B`/`2B` 开箱即用）。
-   * **待办**：在电脑旁登录 TokenDance 开发者后台注册 Public PKCE 应用（回调域允许 `http://127.0.0.1` 任意端口），将获取到的 `client_id` 与授权/令牌 URL 填入 `AuthEndpoints.TOKENDANCE_OAUTH` 即可一键激活线上 Jev 决策与 TokenDance Tier 2 通道。
+1. **词元跳动 PKCE 已零门槛开箱就绪（免后台注册，防误扣费设计）**：
+   * [AuthEndpoints.kt](./core/src/main/kotlin/dev/vibetranslate/core/auth/AuthEndpoints.kt) 已按官方文档完整对接无 `client_id` 的 S256 PKCE 授权端点（`https://tokendance.space/auth` + `https://tokendance.space/portal/api/v1/auth/keys`，应用归因 `app_url = app://vibetranslate`，请求头 `X-App-URL` + 响应头 `TokenDance-Recovery-Action` 恢复联动）。
+   * **防偷扣费红线**：词元跳动 PKCE 仅用于激活 System 1 免费决策链（优先调用长期免费模型 **`ateve-jev-v1`**，临时异常时自动降级 **`bocha-jev-v1`** → 本地启发式），默认翻译瀑布流已移除付费 LLM 通道，确保所有大批量文本翻译始终停留在免费源（OpenRouter `:free` 池 + Bilibili `Index-Translate-9B`/`2B` → Edge → Google → MyMemory）。
 2. **更多第三方模组专属搜索与自定义 GUI 扩展**：
    * **JEI / EMI / REI 译文反查联动**：注入搜索索引构建切面，支持在英文客户端或动态懒汉化尚未遍历到的词条上用中文/拼音检索物品。
    * **FTB Quests / Patchouli 真机整合包回归压测**：在安装有真实大型任务整合包（如 ATM9 / Prominence II）的 `1.20.1` / `1.21.1` 实例中进一步微调复杂富文本段落折行细节。

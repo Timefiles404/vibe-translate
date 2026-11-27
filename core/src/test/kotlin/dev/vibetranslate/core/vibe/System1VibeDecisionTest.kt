@@ -48,7 +48,8 @@ class System1VibeDecisionTest {
         val mockTransport = object : HttpTransport {
             override suspend fun execute(request: HttpRequestSpec): HttpResponseData {
                 assertEquals("Bearer test-td-token", request.headers["Authorization"])
-                assertTrue(request.body!!.contains("\"model\":\"bocha-jev-v1\""))
+                assertEquals("app://vibetranslate", request.headers["X-App-URL"])
+                assertTrue(request.body!!.contains("\"model\":\"ateve-jev-v1\""))
                 return HttpResponseData(statusCode = 200, body = nextBody)
             }
         }
@@ -153,5 +154,57 @@ class System1VibeDecisionTest {
         assertFalse(res.evaluatedByJev)
         assertEquals(OutboundAction.AUTO_TRANSLATE, res.action)
         assertEquals(Languages.EN, res.targetLanguage)
+    }
+
+    @Test
+    fun `jev decision engine surfaces TokenDance-Recovery-Action header and falls back to local engine`() = runTest {
+        var receivedRecoveryAction: String? = null
+        val expiredKeyTransport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequestSpec): HttpResponseData {
+                return HttpResponseData(
+                    statusCode = 401,
+                    body = """{"error":"invalid_api_key"}""",
+                    headers = mapOf("TokenDance-Recovery-Action" to listOf("reauthorize_api_key")),
+                )
+            }
+        }
+        val jev = JevDecisionEngine(
+            httpTransport = expiredKeyTransport,
+            bearerTokenProvider = { "expired-token" },
+            onRecoveryAction = { receivedRecoveryAction = it },
+        )
+        val adaptive = AdaptiveVibeDecisionEngine(jevEngine = jev, hasActiveToken = { true })
+
+        val res = adaptive.classifyTerm(TermContext("Diamond Pickaxe", userPrimaryLang = Languages.ZH_CN))
+        assertEquals("reauthorize_api_key", receivedRecoveryAction)
+        assertFalse(res.evaluatedByJev)
+        assertEquals(TermCategory.TRANSLATABLE_GAME_TERM, res.category)
+    }
+
+    @Test
+    fun `jev decision engine fails over from primary ateve-jev-v1 to bocha-jev-v1 on transient error`() = runTest {
+        val triedModels = mutableListOf<String>()
+        val failoverTransport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequestSpec): HttpResponseData {
+                val model = Regex(""""model"\s*:\s*"([^"]+)"""").find(request.body.orEmpty())?.groupValues?.get(1).orEmpty()
+                triedModels.add(model)
+                return if (model == "ateve-jev-v1") {
+                    HttpResponseData(statusCode = 503, body = """{"error":"temporarily overloaded"}""")
+                } else {
+                    HttpResponseData(
+                        statusCode = 200,
+                        body = """{"model":"bocha-jev-v1","answers":{"is_clean_and_faithful":{"type":"noul","noul":0.92}}}""",
+                    )
+                }
+            }
+        }
+        val engine = JevDecisionEngine(
+            httpTransport = failoverTransport,
+            bearerTokenProvider = { "td-key" },
+        )
+        val qc = engine.inspectQuality(QualityCheckContext("Slayer Sword", "屠戮之剑", "en", "zh-CN"))
+        assertEquals(listOf("ateve-jev-v1", "bocha-jev-v1"), triedModels)
+        assertTrue(qc.evaluatedByJev)
+        assertTrue(qc.isCleanAndFaithful)
     }
 }

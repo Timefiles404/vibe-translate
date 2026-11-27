@@ -457,7 +457,9 @@ sequenceDiagram
     Mod-->>Player: 聊天栏轻提示「已连接沉浸式加速引擎」
 ```
 
-* **端点管理规范**：所有第三方 OAuth 授权 URL、Token 交换 URL 与 `client_id` 统一收敛在 `AuthEndpoints.kt`。对于尚未最终确认公开参数的端点，以显式 `TODO` 常量与 `isConfigured()` 自检守卫标记，未配置时调用会给出清晰提示而绝不发送伪造请求。
+* **端点与防误扣费规范**：
+  * 词元跳动与 OpenRouter 均采用无 `client_id` 客户端 S256 PKCE 授权（词元跳动授权页 `https://tokendance.space/auth`，交换端点 `POST https://tokendance.space/portal/api/v1/auth/keys`，统一携带应用归因 `app_url=app://vibetranslate` 与请求头 `X-App-URL: app://vibetranslate`，并监听 `TokenDance-Recovery-Action` 响应头优雅降级）。
+  * 为避免玩家在游戏内不知情地消耗付费额度，词元跳动凭证默认**仅驱动 System 1 结构化决策（主模型 `ateve-jev-v1`，降级备选 `bocha-jev-v1`）**，正文批量翻译默认只调度免费通道（OpenRouter `:free` 池与 Tier 1 免登录瀑布流）。
 
 ---
 

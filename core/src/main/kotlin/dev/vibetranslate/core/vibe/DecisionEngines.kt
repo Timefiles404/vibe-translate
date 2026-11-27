@@ -177,13 +177,16 @@ class LocalHeuristicDecisionEngine(
 }
 
 /**
- * TypeSafe AI System One (`bocha-jev-v1`) HTTP client routed through TokenDance gateway.
+ * TypeSafe AI System One (`ateve-jev-v1` primary -> `bocha-jev-v1` fallback) HTTP client routed through TokenDance gateway.
  */
 class JevDecisionEngine(
     private val httpTransport: HttpTransport,
     private val bearerTokenProvider: () -> String?,
     private val endpointUrl: String = AuthEndpoints.TOKENDANCE_SYSTEM_ONE_URL,
-    private val requestTimeoutMillis: Long = 1_200L,
+    private val requestTimeoutMillis: Long = 1_500L,
+    private val appUrl: String = AuthEndpoints.TOKENDANCE_APP_URL,
+    private val models: List<String> = AuthEndpoints.TOKENDANCE_JEV_MODELS,
+    private val onRecoveryAction: ((String) -> Unit)? = null,
 ) : VibeDecisionEngine {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -253,23 +256,49 @@ class JevDecisionEngine(
     private suspend fun postSystemOne(payload: JevSystemOneRequest) = withTimeout(requestTimeoutMillis) {
         val token = bearerTokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("Missing TokenDance Bearer token for JevDecisionEngine")
-        val response = httpTransport.execute(
-            HttpRequestSpec(
-                method = "POST",
-                url = endpointUrl,
-                headers = mapOf(
-                    "Authorization" to "Bearer $token",
-                    "Content-Type" to "application/json",
-                    "Accept" to "application/json",
-                ),
-                body = json.encodeToString(payload),
-                timeoutMillis = requestTimeoutMillis,
-            ),
-        )
-        if (!response.isSuccess) {
-            throw IllegalStateException("Jev HTTP ${response.statusCode}: ${response.body.take(200)}")
+        val candidateModels = models.ifEmpty { listOf(payload.model) }
+        var lastError: Throwable? = null
+
+        for (candidateModel in candidateModels) {
+            val reqForModel = if (payload.model == candidateModel) payload else payload.copy(model = candidateModel)
+            val response = try {
+                httpTransport.execute(
+                    HttpRequestSpec(
+                        method = "POST",
+                        url = endpointUrl,
+                        headers = mapOf(
+                            "Authorization" to "Bearer $token",
+                            "Content-Type" to "application/json",
+                            "Accept" to "application/json",
+                            "X-App-URL" to appUrl,
+                        ),
+                        body = json.encodeToString(reqForModel),
+                        timeoutMillis = requestTimeoutMillis,
+                    ),
+                )
+            } catch (t: Throwable) {
+                lastError = t
+                continue
+            }
+
+            if (response.isSuccess) {
+                return@withTimeout JevResponseParser.extractAnswersObject(json.parseToJsonElement(response.body))
+            }
+
+            val recoveryAction = response.headers.entries
+                .firstOrNull { it.key.equals("TokenDance-Recovery-Action", ignoreCase = true) }
+                ?.value
+                ?.firstOrNull()
+                ?.trim()
+            if (!recoveryAction.isNullOrEmpty()) {
+                runCatching { onRecoveryAction?.invoke(recoveryAction) }
+                // Account-level auth/balance/quota failures apply to all models; stop immediately.
+                throw IllegalStateException("Jev HTTP ${response.statusCode} ($recoveryAction): ${response.body.take(200)}")
+            }
+            lastError = IllegalStateException("Jev $candidateModel HTTP ${response.statusCode}: ${response.body.take(200)}")
         }
-        JevResponseParser.extractAnswersObject(json.parseToJsonElement(response.body))
+
+        throw lastError ?: IllegalStateException("All Jev models failed")
     }
 }
 

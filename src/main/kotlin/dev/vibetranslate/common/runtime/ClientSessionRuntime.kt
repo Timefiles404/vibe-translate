@@ -2,6 +2,7 @@ package dev.vibetranslate.common.runtime
 
 import dev.vibetranslate.common.VibeTranslateClient
 import dev.vibetranslate.common.hook.ClientLanguageHook
+import dev.vibetranslate.common.hook.InboundChatHook
 import dev.vibetranslate.core.VibeTranslateCore
 import dev.vibetranslate.core.auth.AuthEndpoints
 import dev.vibetranslate.core.auth.AuthProviderId
@@ -36,7 +37,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
+import net.minecraft.network.chat.Component
 //? if fabric {
 import net.fabricmc.loader.api.FabricLoader
 //?}
@@ -136,9 +139,31 @@ object ClientSessionRuntime {
             l1Cache = L1TranslationCache(maxEntries = 12_288)
 
             val localHeuristic = LocalHeuristicDecisionEngine(guard)
+            val recoveryNotified = ConcurrentHashMap.newKeySet<String>()
             val jevEngine = JevDecisionEngine(
                 httpTransport = httpTransport,
                 bearerTokenProvider = { credentialStore.getValidToken(AuthProviderId.TOKENDANCE) },
+                onRecoveryAction = { action ->
+                    if (action == "reauthorize_api_key") {
+                        credentialStore.removeCredential(AuthProviderId.TOKENDANCE)
+                    }
+                    if (recoveryNotified.add(action)) {
+                        val notice = when (action) {
+                            "reauthorize_api_key" ->
+                                "[Vibe] 词元跳动 Key 已失效或过期，已自动回退至本地决策引擎，可输入 ``login tokendance 重新授权。"
+                            "top_up_balance" ->
+                                "[Vibe] 词元跳动账户余额不足，已无感回退至本地离线决策（免费翻译不受影响）。"
+                            "api_key_quota" ->
+                                "[Vibe] 词元跳动 Key 已达额度上限，已无感回退至本地离线决策（免费翻译不受影响）。"
+                            else -> null
+                        }
+                        if (notice != null) {
+                            InboundChatHook.postInternalSystemNotice(
+                                Component.literal(notice).withStyle(ChatFormatting.YELLOW),
+                            )
+                        }
+                    }
+                },
             )
             decisionEngine = AdaptiveVibeDecisionEngine(
                 jevEngine = jevEngine,
@@ -146,13 +171,10 @@ object ClientSessionRuntime {
                 hasActiveToken = { credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null },
             )
 
+            // Bulk text translation stays 100% free (OpenRouter :free pool + keyless Tier 1 waterfall).
+            // TokenDance PKCE intentionally powers ONLY System 1 (`bocha-jev-v1`) to avoid unexpected user billing.
             waterfallRouter = WaterfallTranslationRouter(
                 listOf(
-                    ManagedProviderSlot(
-                        provider = AuthenticatedLlmTranslateProvider.tokenDance(credentialStore, httpTransport),
-                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 30_000L),
-                        rateLimiter = TokenBucketRateLimiter(capacity = 40.0, refillPerSecond = 12.0),
-                    ),
                     ManagedProviderSlot(
                         provider = AuthenticatedLlmTranslateProvider.openRouterFree(credentialStore, httpTransport),
                         circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 30_000L),

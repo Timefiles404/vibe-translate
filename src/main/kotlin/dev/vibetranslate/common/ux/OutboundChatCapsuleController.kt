@@ -321,7 +321,7 @@ object OutboundChatCapsuleController {
                 val or = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.OPENROUTER) != null
                 val msg = "[Vibe] 界限=${b.key.id} | 状态=${b.state} | 主导语种=${b.dominantLanguage} | " +
                     "画像=$userLang | 发言策略=${b.outboundPolicy} | L1=${ClientSessionRuntime.l1Cache.size()} | " +
-                    "Tier2=(TokenDance:$td, OpenRouter:$or)"
+                    "PKCE=(词元跳动Jev:$td, OpenRouter免费池:$or)"
                 InboundChatHook.postInternalSystemNotice(Component.literal(msg).withStyle(ChatFormatting.AQUA))
             }
             "login", "auth" -> {
@@ -389,9 +389,13 @@ object OutboundChatCapsuleController {
                 }
                 when (outcome) {
                     is LoopbackPkceAuthenticator.AuthOutcome.Success -> {
+                        val readyText = if (chosenConfig.providerId == AuthProviderId.TOKENDANCE) {
+                            "[Vibe] 已连接词元跳动，System 1 (ateve-jev-v1 / bocha-jev-v1) 免费氛围决策已激活（正文翻译保持全免费源，绝不偷扣付费额度）！"
+                        } else {
+                            "[Vibe] 已成功连接 ${chosenConfig.displayName} 免费润色通道！"
+                        }
                         InboundChatHook.postInternalSystemNotice(
-                            Component.literal("[Vibe] 已成功连接 ${chosenConfig.displayName} 沉浸式加速引擎！")
-                                .withStyle(ChatFormatting.GREEN),
+                            Component.literal(readyText).withStyle(ChatFormatting.GREEN),
                         )
                     }
                     is LoopbackPkceAuthenticator.AuthOutcome.EndpointNotConfigured -> {
