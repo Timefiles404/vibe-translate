@@ -75,7 +75,8 @@ object ClientLanguageHook {
                 is TranslationCoordinator.SyncResolution.Bypassed -> resolvedValue
                 is TranslationCoordinator.SyncResolution.MissPending -> resolvedValue
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("ClientLanguageHook", t)
             return resolvedValue
         } finally {
             reentrancyGuard.set(false)

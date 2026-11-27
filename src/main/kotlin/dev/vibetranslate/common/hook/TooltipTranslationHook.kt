@@ -54,7 +54,8 @@ object TooltipTranslationHook {
                 }
             }
             return modified ?: lines
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("TooltipTranslationHook", t)
             return lines
         } finally {
             reentrancyGuard.set(false)

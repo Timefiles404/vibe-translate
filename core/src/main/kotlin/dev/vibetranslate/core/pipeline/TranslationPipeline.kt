@@ -6,6 +6,8 @@ import dev.vibetranslate.core.boundary.TranslationBoundary
 import dev.vibetranslate.core.cache.L1TranslationCache
 import dev.vibetranslate.core.cache.L2BoundaryStore
 import dev.vibetranslate.core.cache.TranslationCacheKey
+import dev.vibetranslate.core.diag.DiagnosticsEventCategory
+import dev.vibetranslate.core.diag.DiagnosticsRecorder
 import dev.vibetranslate.core.model.BoundaryArchetype
 import dev.vibetranslate.core.model.Languages
 import dev.vibetranslate.core.model.TextImportance
@@ -164,6 +166,7 @@ class TranslationCoordinator(
     private val batchScheduler: MicroBatchScheduler,
     val epochManager: SessionEpochManager = SessionEpochManager(),
     private val onBoundaryTransition: ((BoundaryKey, BoundaryState, String) -> Unit)? = null,
+    private val diagnostics: DiagnosticsRecorder? = null,
 ) {
     sealed interface SyncResolution<out T> {
         data class Bypassed<T>(val original: T) : SyncResolution<T>
@@ -214,14 +217,17 @@ class TranslationCoordinator(
         // 3. System 0 Do-Not-Translate Guard + Player Name Shielding
         val guardDecision = guard.inspect(rawText)
         if (guardDecision !is DoNotTranslateGuard.GuardDecision.Proceed) {
+            diagnostics?.recordBypassed()
             return SyncResolution.Bypassed(rawText)
         }
 
         // 4. Glossary immediate checks
         if (boundary.glossary.shouldKeepOriginal(rawText)) {
+            diagnostics?.recordBypassed()
             return SyncResolution.Bypassed(rawText)
         }
         boundary.glossary.findLockedTranslation(rawText)?.let { locked ->
+            diagnostics?.recordL1Hit()
             return SyncResolution.Hit(locked)
         }
 
@@ -231,6 +237,7 @@ class TranslationCoordinator(
             detection.confidence >= 0.65 &&
             Languages.isSameLanguageFamily(detection.language, targetLang)
         ) {
+            diagnostics?.recordBypassed()
             return SyncResolution.Bypassed(rawText)
         }
 
@@ -248,10 +255,12 @@ class TranslationCoordinator(
         )
 
         l1Cache.get(cacheKey)?.let { cachedTemplateTranslation ->
+            diagnostics?.recordL1Hit()
             val withArgs = TemplateNormalizer.restore(cachedTemplateTranslation, normalized.arguments)
             val fullyRestored = guard.restorePlayers(withArgs, guardDecision.shieldedPlayers)
             return SyncResolution.Hit(fullyRestored)
         }
+        diagnostics?.recordL1Miss()
 
         // 7. Non-blocking background enqueue (deduplicated per CacheKey, fanning out to all callers)
         val capturedEpoch = epochManager.currentEpoch()
@@ -351,6 +360,7 @@ class TranslationCoordinator(
         // Check L2 persistent shard before hitting remote network
         val fromL2 = l2Store.get(cacheKey.sourceLang, cacheKey.targetLang, cacheKey.normalizedTemplate)
         if (fromL2 != null) {
+            diagnostics?.recordL2Hit()
             l1Cache.put(cacheKey, fromL2)
             for (cb in waiterList) {
                 runCatching { cb(fromL2) }
@@ -368,6 +378,13 @@ class TranslationCoordinator(
                 archetype = boundary.archetype,
                 vibeTone = VibeTone.CASUAL_GAMER,
                 glossaryHints = glossaryHints,
+            )
+        }.onFailure { err ->
+            diagnostics?.recordEvent(
+                category = DiagnosticsEventCategory.PIPELINE,
+                level = "WARN",
+                summary = "Remote translate failed (${cacheKey.sourceLang}->${cacheKey.targetLang})",
+                detail = err.message ?: err::class.java.simpleName,
             )
         }.getOrNull() ?: return
 

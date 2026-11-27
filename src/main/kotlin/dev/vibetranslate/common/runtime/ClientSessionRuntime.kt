@@ -12,6 +12,13 @@ import dev.vibetranslate.core.boundary.BoundaryKey
 import dev.vibetranslate.core.boundary.TranslationBoundary
 import dev.vibetranslate.core.cache.L1TranslationCache
 import dev.vibetranslate.core.cache.L2BoundaryStore
+import dev.vibetranslate.core.diag.BoundaryDiagnosticSnapshot
+import dev.vibetranslate.core.diag.DiagnosticsEventCategory
+import dev.vibetranslate.core.diag.DiagnosticsRecorder
+import dev.vibetranslate.core.diag.EnvironmentDiagnosticSnapshot
+import dev.vibetranslate.core.diag.ProbeResult
+import dev.vibetranslate.core.model.BoundaryArchetype
+import dev.vibetranslate.core.net.HttpRequestSpec
 import dev.vibetranslate.core.net.JdkHttpClientTransport
 import dev.vibetranslate.core.pipeline.DoNotTranslateGuard
 import dev.vibetranslate.core.pipeline.MicroBatchScheduler
@@ -24,11 +31,13 @@ import dev.vibetranslate.core.provider.GoogleGtxTranslateProvider
 import dev.vibetranslate.core.provider.ManagedProviderSlot
 import dev.vibetranslate.core.provider.MicrosoftEdgeTranslateProvider
 import dev.vibetranslate.core.provider.MyMemoryTranslateProvider
+import dev.vibetranslate.core.provider.ProviderBatchRequest
 import dev.vibetranslate.core.provider.TokenBucketRateLimiter
 import dev.vibetranslate.core.provider.WaterfallTranslationRouter
 import dev.vibetranslate.core.vibe.AdaptiveVibeDecisionEngine
 import dev.vibetranslate.core.vibe.JevDecisionEngine
 import dev.vibetranslate.core.vibe.LocalHeuristicDecisionEngine
+import dev.vibetranslate.core.vibe.OutboundContext
 import dev.vibetranslate.core.vibe.UserLanguageProfiler
 import java.nio.file.Path
 import java.util.Locale
@@ -37,7 +46,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import net.minecraft.ChatFormatting
+import net.minecraft.SharedConstants
 import net.minecraft.client.Minecraft
 import net.minecraft.network.chat.Component
 //? if fabric {
@@ -53,13 +64,25 @@ import net.fabricmc.loader.api.FabricLoader
 /**
  * Central client-side translation session runtime managing `:core` instances,
  * environment boundary transitions (`server:` / `world:` / `pack:`), online player shielding,
- * and `sessionEpoch` invalidation.
+ * `sessionEpoch` invalidation, and developer diagnostics telemetry.
  */
 object ClientSessionRuntime {
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val l2Stores = ConcurrentHashMap<BoundaryKey, L2BoundaryStore>()
+
+    val diagnostics = DiagnosticsRecorder(
+        maxEvents = 160,
+        traceSink = { line -> VibeTranslateClient.logger.info(line) },
+    )
+
+    @Volatile
+    var developerModeEnabled: Boolean = false
+
+    @Volatile
+    var probeInProgress: Boolean = false
+        private set
 
     @Volatile
     private var bootCompleted = false
@@ -82,6 +105,8 @@ object ClientSessionRuntime {
     lateinit var l1Cache: L1TranslationCache
         private set
     lateinit var decisionEngine: AdaptiveVibeDecisionEngine
+        private set
+    lateinit var jevEngine: JevDecisionEngine
         private set
     lateinit var waterfallRouter: WaterfallTranslationRouter
         private set
@@ -111,6 +136,7 @@ object ClientSessionRuntime {
             try {
                 bootstrapInternal()
             } catch (t: Throwable) {
+                diagnostics.recordHookError("RuntimeBootstrap", t)
                 if (!bootErrorLogged) {
                     bootErrorLogged = true
                     VibeTranslateClient.logger.error("[Vibe Translate] Failed to bootstrap ClientSessionRuntime", t)
@@ -120,137 +146,155 @@ object ClientSessionRuntime {
         }
     }
 
+    fun recordHookErrorSafely(surface: String, throwable: Throwable) {
+        runCatching { diagnostics.recordHookError(surface, throwable) }
+    }
+
     private fun bootstrapInternal() {
         val mc = Minecraft.getInstance()
         val gameDir = mc?.gameDirectory?.toPath() ?: Path.of(".")
         configRoot = gameDir.resolve("config").resolve(VibeTranslateCore.MOD_ID)
 
-            credentialStore = CredentialStore(configRoot)
-            httpTransport = JdkHttpClientTransport()
-            pkceAuthenticator = LoopbackPkceAuthenticator(httpTransport, credentialStore)
+        credentialStore = CredentialStore(configRoot)
+        httpTransport = JdkHttpClientTransport()
+        pkceAuthenticator = LoopbackPkceAuthenticator(httpTransport, credentialStore)
 
-            val initialMcLang = runCatching { mc?.languageManager?.selected }.getOrNull() ?: "en_us"
-            lastLocaleCode = initialMcLang
-            profiler = UserLanguageProfiler(
-                osLocaleRaw = Locale.getDefault().toLanguageTag(),
-                mcLocaleRaw = initialMcLang,
-            )
-            guard = DoNotTranslateGuard()
-            l1Cache = L1TranslationCache(maxEntries = 12_288)
+        val initialMcLang = runCatching { mc?.languageManager?.selected }.getOrNull() ?: "en_us"
+        lastLocaleCode = initialMcLang
+        profiler = UserLanguageProfiler(
+            osLocaleRaw = Locale.getDefault().toLanguageTag(),
+            mcLocaleRaw = initialMcLang,
+        )
+        guard = DoNotTranslateGuard()
+        l1Cache = L1TranslationCache(maxEntries = 12_288)
 
-            val localHeuristic = LocalHeuristicDecisionEngine(guard)
-            val recoveryNotified = ConcurrentHashMap.newKeySet<String>()
-            val jevEngine = JevDecisionEngine(
-                httpTransport = httpTransport,
-                bearerTokenProvider = { credentialStore.getValidToken(AuthProviderId.TOKENDANCE) },
-                onRecoveryAction = { action ->
-                    if (action == "reauthorize_api_key") {
-                        credentialStore.removeCredential(AuthProviderId.TOKENDANCE)
+        val localHeuristic = LocalHeuristicDecisionEngine(guard)
+        val recoveryNotified = ConcurrentHashMap.newKeySet<String>()
+        jevEngine = JevDecisionEngine(
+            httpTransport = httpTransport,
+            bearerTokenProvider = { credentialStore.getValidToken(AuthProviderId.TOKENDANCE) },
+            onRecoveryAction = { action ->
+                if (action == "reauthorize_api_key") {
+                    credentialStore.removeCredential(AuthProviderId.TOKENDANCE)
+                }
+                if (recoveryNotified.add(action)) {
+                    val notice = when (action) {
+                        "reauthorize_api_key" ->
+                            "[Vibe] 词元跳动 Key 已失效或过期，已自动回退至本地决策引擎，可在三空格面板选择「连接词元跳动」重新授权。"
+                        "top_up_balance" ->
+                            "[Vibe] 词元跳动账户余额不足，已无感回退至本地离线决策（免费翻译不受影响）。"
+                        "api_key_quota" ->
+                            "[Vibe] 词元跳动 Key 已达额度上限，已无感回退至本地离线决策（免费翻译不受影响）。"
+                        else -> null
                     }
-                    if (recoveryNotified.add(action)) {
-                        val notice = when (action) {
-                            "reauthorize_api_key" ->
-                                "[Vibe] 词元跳动 Key 已失效或过期，已自动回退至本地决策引擎，可输入 ``login tokendance 重新授权。"
-                            "top_up_balance" ->
-                                "[Vibe] 词元跳动账户余额不足，已无感回退至本地离线决策（免费翻译不受影响）。"
-                            "api_key_quota" ->
-                                "[Vibe] 词元跳动 Key 已达额度上限，已无感回退至本地离线决策（免费翻译不受影响）。"
-                            else -> null
-                        }
-                        if (notice != null) {
-                            InboundChatHook.postInternalSystemNotice(
-                                Component.literal(notice).withStyle(ChatFormatting.YELLOW),
-                            )
-                        }
+                    if (notice != null) {
+                        InboundChatHook.postInternalSystemNotice(
+                            Component.literal(notice).withStyle(ChatFormatting.YELLOW),
+                        )
                     }
-                },
-            )
-            decisionEngine = AdaptiveVibeDecisionEngine(
-                jevEngine = jevEngine,
-                fallbackEngine = localHeuristic,
-                hasActiveToken = { credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null },
-            )
+                }
+            },
+            diagnostics = diagnostics,
+        )
+        decisionEngine = AdaptiveVibeDecisionEngine(
+            jevEngine = jevEngine,
+            fallbackEngine = localHeuristic,
+            hasActiveToken = { credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null },
+        )
 
-            // Bulk text translation stays 100% free (OpenRouter :free pool + keyless Tier 1 waterfall).
-            // TokenDance PKCE intentionally powers ONLY System 1 (`bocha-jev-v1`) to avoid unexpected user billing.
-            waterfallRouter = WaterfallTranslationRouter(
-                listOf(
-                    ManagedProviderSlot(
-                        provider = AuthenticatedLlmTranslateProvider.openRouterFree(credentialStore, httpTransport),
-                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 30_000L),
-                        rateLimiter = TokenBucketRateLimiter(capacity = 25.0, refillPerSecond = 6.0),
-                    ),
-                    ManagedProviderSlot(
-                        provider = BilibiliIndexTranslateProvider(
-                            httpTransport = httpTransport,
-                            modelName = BilibiliIndexTranslateProvider.DEFAULT_MODEL_9B,
-                            id = "bilibili_index_9b",
-                        ),
-                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
-                        rateLimiter = TokenBucketRateLimiter(capacity = 32.0, refillPerSecond = 8.0),
-                    ),
-                    ManagedProviderSlot(
-                        provider = BilibiliIndexTranslateProvider(
-                            httpTransport = httpTransport,
-                            modelName = BilibiliIndexTranslateProvider.FAST_MODEL_2B,
-                            id = "bilibili_index_2b",
-                        ),
-                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
-                        rateLimiter = TokenBucketRateLimiter(capacity = 40.0, refillPerSecond = 12.0),
-                    ),
-                    ManagedProviderSlot(
-                        provider = MicrosoftEdgeTranslateProvider(httpTransport),
-                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
-                        rateLimiter = TokenBucketRateLimiter(capacity = 40.0, refillPerSecond = 12.0),
-                    ),
-                    ManagedProviderSlot(
-                        provider = GoogleGtxTranslateProvider(httpTransport),
-                        circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 60_000L),
-                        rateLimiter = TokenBucketRateLimiter(capacity = 25.0, refillPerSecond = 6.0),
-                    ),
-                    ManagedProviderSlot(
-                        provider = MyMemoryTranslateProvider(httpTransport),
-                        circuitBreaker = CircuitBreaker(failureThreshold = 2, openCooldownMillis = 90_000L),
-                        rateLimiter = TokenBucketRateLimiter(capacity = 10.0, refillPerSecond = 1.5),
-                    ),
+        // Bulk text translation stays 100% free (OpenRouter :free pool + keyless Tier 1 waterfall).
+        // TokenDance PKCE intentionally powers ONLY free System 1 (`ateve-jev-v1` / `bocha-jev-v1`).
+        waterfallRouter = WaterfallTranslationRouter(
+            slots = listOf(
+                ManagedProviderSlot(
+                    provider = AuthenticatedLlmTranslateProvider.openRouterFree(credentialStore, httpTransport),
+                    circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 30_000L),
+                    rateLimiter = TokenBucketRateLimiter(capacity = 25.0, refillPerSecond = 6.0),
                 ),
-            )
+                ManagedProviderSlot(
+                    provider = BilibiliIndexTranslateProvider(
+                        httpTransport = httpTransport,
+                        modelName = BilibiliIndexTranslateProvider.DEFAULT_MODEL_9B,
+                        id = "bilibili_index_9b",
+                    ),
+                    circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
+                    rateLimiter = TokenBucketRateLimiter(capacity = 32.0, refillPerSecond = 8.0),
+                ),
+                ManagedProviderSlot(
+                    provider = BilibiliIndexTranslateProvider(
+                        httpTransport = httpTransport,
+                        modelName = BilibiliIndexTranslateProvider.FAST_MODEL_2B,
+                        id = "bilibili_index_2b",
+                    ),
+                    circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
+                    rateLimiter = TokenBucketRateLimiter(capacity = 40.0, refillPerSecond = 12.0),
+                ),
+                ManagedProviderSlot(
+                    provider = MicrosoftEdgeTranslateProvider(httpTransport),
+                    circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 45_000L),
+                    rateLimiter = TokenBucketRateLimiter(capacity = 40.0, refillPerSecond = 12.0),
+                ),
+                ManagedProviderSlot(
+                    provider = GoogleGtxTranslateProvider(httpTransport),
+                    circuitBreaker = CircuitBreaker(failureThreshold = 3, openCooldownMillis = 60_000L),
+                    rateLimiter = TokenBucketRateLimiter(capacity = 25.0, refillPerSecond = 6.0),
+                ),
+                ManagedProviderSlot(
+                    provider = MyMemoryTranslateProvider(httpTransport),
+                    circuitBreaker = CircuitBreaker(failureThreshold = 2, openCooldownMillis = 90_000L),
+                    rateLimiter = TokenBucketRateLimiter(capacity = 10.0, refillPerSecond = 1.5),
+                ),
+            ),
+            diagnostics = diagnostics,
+        )
 
-            val scheduler = MicroBatchScheduler(
-                scope = scope,
-                router = waterfallRouter,
-                windowMillis = 95L,
-                maxBatchSize = 16,
-            )
+        val scheduler = MicroBatchScheduler(
+            scope = scope,
+            router = waterfallRouter,
+            windowMillis = 95L,
+            maxBatchSize = 16,
+        )
 
-            coordinator = TranslationCoordinator(
-                scope = scope,
-                profiler = profiler,
-                guard = guard,
-                l1Cache = l1Cache,
-                l2StoreProvider = ::getOrCreateL2Store,
-                decisionEngine = decisionEngine,
-                batchScheduler = scheduler,
-                epochManager = epochManager,
-                onBoundaryTransition = { key, newState, dominant ->
-                    VibeTranslateClient.logger.info(
-                        "[Vibe Translate] Boundary {} transitioned PROBING -> {} (dominant={})",
-                        key.id,
-                        newState,
-                        dominant,
-                    )
-                },
-            )
+        coordinator = TranslationCoordinator(
+            scope = scope,
+            profiler = profiler,
+            guard = guard,
+            l1Cache = l1Cache,
+            l2StoreProvider = ::getOrCreateL2Store,
+            decisionEngine = decisionEngine,
+            batchScheduler = scheduler,
+            epochManager = epochManager,
+            onBoundaryTransition = { key, newState, dominant ->
+                diagnostics.recordEvent(
+                    category = DiagnosticsEventCategory.BOUNDARY,
+                    level = "INFO",
+                    summary = "${key.id} PROBING -> $newState (dominant=$dominant)",
+                )
+                VibeTranslateClient.logger.info(
+                    "[Vibe Translate] Boundary {} transitioned PROBING -> {} (dominant={})",
+                    key.id,
+                    newState,
+                    dominant,
+                )
+            },
+            diagnostics = diagnostics,
+        )
 
-            val packKey = BoundaryKey.forModpack(collectLoadedModSignatures())
-            packBoundary = loadBoundary(packKey)
+        val packKey = BoundaryKey.forModpack(collectLoadedModSignatures())
+        packBoundary = loadBoundary(packKey)
 
-            bootCompleted = true
-            VibeTranslateClient.logger.info(
-                "[Vibe Translate] Session runtime ready (modpack boundary: {}, configRoot: {})",
-                packKey.id,
-                configRoot.toAbsolutePath(),
-            )
+        bootCompleted = true
+        diagnostics.recordEvent(
+            category = DiagnosticsEventCategory.BOUNDARY,
+            level = "INFO",
+            summary = "Runtime bootstrapped (${packKey.id}, state=${packBoundary.state})",
+            detail = "proxy=${httpTransport.proxySelector.describeActiveProxy()}",
+        )
+        VibeTranslateClient.logger.info(
+            "[Vibe Translate] Session runtime ready (modpack boundary: {}, configRoot: {})",
+            packKey.id,
+            configRoot.toAbsolutePath(),
+        )
     }
 
     /**
@@ -267,6 +311,11 @@ object ClientSessionRuntime {
             lastLocaleCode = selectedLang
             profiler.updateLocales(mcLocaleRaw = selectedLang)
             ClientLanguageHook.clearDynamicOverrides()
+            diagnostics.recordEvent(
+                category = DiagnosticsEventCategory.BOUNDARY,
+                level = "INFO",
+                summary = "MC locale changed -> $selectedLang (preferred=${profiler.preferredLanguage()})",
+            )
         }
 
         // 2. Determine current environment signature
@@ -297,9 +346,15 @@ object ClientSessionRuntime {
                 singleplayerSrv != null -> BoundaryKey.forSingleplayerWorld(singleplayerSrv.worldData.levelName)
                 else -> BoundaryKey.forSingleplayerWorld("client_world")
             }
-            currentWorldBoundary = loadBoundary(newKey)
+            val loaded = loadBoundary(newKey)
+            currentWorldBoundary = loaded
             lastSyncedEnvToken = envToken
             lastPlayerSyncMs = 0L
+            diagnostics.recordEvent(
+                category = DiagnosticsEventCategory.BOUNDARY,
+                level = "INFO",
+                summary = "Switched boundary -> ${newKey.id} (${loaded.state}, dom=${loaded.dominantLanguage})",
+            )
             VibeTranslateClient.logger.info("[Vibe Translate] Switched active boundary -> {}", newKey.id)
         }
 
@@ -327,6 +382,262 @@ object ClientSessionRuntime {
             store.saveProfile(profileSnap)
             store.saveGlossary(boundary.glossary)
         }
+    }
+
+    fun clearAllVolatileCaches() {
+        ensureBootstrapped()
+        l1Cache.clear()
+        ClientLanguageHook.clearDynamicOverrides()
+        diagnostics.recordEvent(
+            category = DiagnosticsEventCategory.UX,
+            level = "INFO",
+            summary = "Cleared L1 memory cache & ClientLanguage overlay",
+        )
+    }
+
+    fun resetActiveBoundaryToProbing(): String {
+        ensureBootstrapped()
+        val current = currentWorldBoundary ?: packBoundary
+        val fresh = TranslationBoundary(
+            key = current.key,
+            initialProfile = null,
+            glossary = current.glossary,
+            guard = guard,
+        )
+        if (currentWorldBoundary != null) {
+            currentWorldBoundary = fresh
+        } else {
+            packBoundary = fresh
+        }
+        l1Cache.invalidateBoundary(current.key)
+        persistBoundaryStateAsync(fresh)
+        diagnostics.recordEvent(
+            category = DiagnosticsEventCategory.BOUNDARY,
+            level = "INFO",
+            summary = "Reset boundary ${current.key.id} -> PROBING",
+        )
+        return current.key.id
+    }
+
+    fun buildEnvironmentSnapshot(): EnvironmentDiagnosticSnapshot {
+        ensureBootstrapped()
+        val active = currentWorldBoundary ?: packBoundary
+        val activeStore = getOrCreateL2Store(active.key)
+        val packStore = getOrCreateL2Store(packBoundary.key)
+
+        return EnvironmentDiagnosticSnapshot(
+            modVersion = resolveModVersion(),
+            platformName = VibeTranslateClient.activePlatformName,
+            mcVersion = resolveMcVersion(),
+            javaVersion = "${System.getProperty("java.version")} (${System.getProperty("java.vendor")})",
+            osName = "${System.getProperty("os.name")} ${System.getProperty("os.version")} (${System.getProperty("os.arch")})",
+            osLocale = Locale.getDefault().toLanguageTag(),
+            mcLocale = lastLocaleCode.ifBlank { "unknown" },
+            preferredLanguage = profiler.preferredLanguage(),
+            detectedProxy = httpTransport.proxySelector.describeActiveProxy(),
+            sessionEpoch = epochManager.currentEpoch(),
+            l1Entries = l1Cache.size(),
+            l1Hits = diagnostics.l1Hits.get(),
+            l1Misses = diagnostics.l1Misses.get(),
+            l2Hits = diagnostics.l2Hits.get(),
+            bypassedCount = diagnostics.bypassedCount.get(),
+            tokenDanceConnected = credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null,
+            openRouterConnected = credentialStore.getValidToken(AuthProviderId.OPENROUTER) != null,
+            developerMode = developerModeEnabled,
+            liveTraceEnabled = diagnostics.liveTraceEnabled,
+            activeBoundary = BoundaryDiagnosticSnapshot(
+                boundaryId = active.key.id,
+                state = active.state.name,
+                dominantLanguage = active.dominantLanguage,
+                archetype = active.archetype.name,
+                outboundPolicy = active.outboundPolicy.name,
+                sampleCount = active.sampleCount,
+                necessityScore = active.necessityScore,
+                l2EntryCount = runCatching { activeStore.entryCount() }.getOrDefault(0),
+                directoryPath = activeStore.directory.toAbsolutePath().toString(),
+            ),
+            packBoundary = BoundaryDiagnosticSnapshot(
+                boundaryId = packBoundary.key.id,
+                state = packBoundary.state.name,
+                dominantLanguage = packBoundary.dominantLanguage,
+                archetype = packBoundary.archetype.name,
+                outboundPolicy = packBoundary.outboundPolicy.name,
+                sampleCount = packBoundary.sampleCount,
+                necessityScore = packBoundary.necessityScore,
+                l2EntryCount = runCatching { packStore.entryCount() }.getOrDefault(0),
+                directoryPath = packStore.directory.toAbsolutePath().toString(),
+            ),
+        )
+    }
+
+    /**
+     * Generates a sanitized Markdown diagnostics report on Dispatchers.IO and reveals it
+     * highlighted in Windows File Explorer / macOS Finder / Linux file manager.
+     */
+    fun exportDiagnosticsReportAsync(
+        revealInOs: Boolean = true,
+        onComplete: ((Path?, Boolean, String?) -> Unit)? = null,
+    ) {
+        ensureBootstrapped()
+        scope.launch(Dispatchers.IO) {
+            try {
+                val env = buildEnvironmentSnapshot()
+                val providers = diagnostics.snapshotProviders(waterfallRouter.orderedSlots)
+                val reportFile = diagnostics.writeMarkdownReport(configRoot, env, providers)
+                val revealed = if (revealInOs) DiagnosticsRecorder.revealFileInOsExplorer(reportFile) else false
+                onComplete?.invoke(reportFile, revealed, null)
+            } catch (t: Throwable) {
+                diagnostics.recordHookError("DiagnosticsExport", t)
+                onComplete?.invoke(null, false, t.message ?: t::class.java.simpleName)
+            }
+        }
+    }
+
+    /**
+     * Runs a live asynchronous connectivity & latency probe against Proxy, Bilibili 9B,
+     * Edge Translate, Google GTX, and (when authenticated) TokenDance Jev (`ateve-jev-v1`).
+     */
+    fun runConnectivityProbeAsync(
+        onComplete: ((List<ProbeResult>) -> Unit)? = null,
+    ) {
+        ensureBootstrapped()
+        if (probeInProgress) return
+        probeInProgress = true
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val results = ArrayList<ProbeResult>()
+
+                // 1. Proxy detection
+                val proxyDesc = httpTransport.proxySelector.describeActiveProxy()
+                results.add(ProbeResult("Proxy Route", true, 0L, proxyDesc))
+
+                // 2. Bilibili Index-Translate-9B live test
+                results.add(
+                    probeStep("Bilibili 9B") {
+                        val provider = BilibiliIndexTranslateProvider(
+                            httpTransport = httpTransport,
+                            modelName = BilibiliIndexTranslateProvider.DEFAULT_MODEL_9B,
+                            id = "probe_bilibili_9b",
+                        )
+                        val out = withTimeout(7_000L) {
+                            provider.translateBatch(
+                                ProviderBatchRequest(
+                                    texts = listOf("Hello world"),
+                                    sourceLang = "en",
+                                    targetLang = "zh",
+                                ),
+                            )
+                        }
+                        "OK -> ${out.firstOrNull().orEmpty().take(32)}"
+                    },
+                )
+
+                // 3. Microsoft Edge Translate auth+request
+                results.add(
+                    probeStep("Edge Translate") {
+                        val resp = httpTransport.execute(
+                            HttpRequestSpec(
+                                method = "GET",
+                                url = "https://edge.microsoft.com/translate/auth",
+                                timeoutMillis = 5_000L,
+                            ),
+                        )
+                        if (!resp.isSuccess) error("HTTP ${resp.statusCode}")
+                        "Auth JWT HTTP ${resp.statusCode}"
+                    },
+                )
+
+                // 4. Google GTX reachability
+                results.add(
+                    probeStep("Google GTX") {
+                        val resp = httpTransport.execute(
+                            HttpRequestSpec(
+                                method = "GET",
+                                url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=t&q=Hello",
+                                timeoutMillis = 5_000L,
+                            ),
+                        )
+                        if (!resp.isSuccess) error("HTTP ${resp.statusCode}")
+                        "HTTP ${resp.statusCode}"
+                    },
+                )
+
+                // 5. TokenDance Jev (if connected)
+                val hasTd = credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null
+                if (hasTd) {
+                    results.add(
+                        probeStep("TokenDance Jev") {
+                            val dec = jevEngine.evaluateOutbound(
+                                OutboundContext(
+                                    draft = "你好，一起打龙吗",
+                                    recentChatMessages = listOf("Anyone want to fight the dragon?"),
+                                    boundaryDominantLang = "en",
+                                    boundaryArchetype = BoundaryArchetype.VANILLA_SURVIVAL,
+                                    userPrimaryLang = "zh",
+                                ),
+                            )
+                            "OK action=${dec.action} prob=${"%.2f".format(dec.shouldTranslateProbability)}"
+                        },
+                    )
+                } else {
+                    results.add(ProbeResult("TokenDance Jev", true, 0L, "未连接（当前使用离线本地决策）"))
+                }
+
+                diagnostics.updateProbeResults(results)
+                onComplete?.invoke(results)
+            } finally {
+                probeInProgress = false
+            }
+        }
+    }
+
+    private suspend fun probeStep(target: String, block: suspend () -> String): ProbeResult {
+        val startNs = System.nanoTime()
+        return try {
+            val detail = block()
+            val ms = (System.nanoTime() - startNs) / 1_000_000L
+            ProbeResult(target = target, ok = true, latencyMs = ms, detail = detail)
+        } catch (t: Throwable) {
+            val ms = (System.nanoTime() - startNs) / 1_000_000L
+            ProbeResult(
+                target = target,
+                ok = false,
+                latencyMs = ms,
+                detail = t.message ?: t::class.java.simpleName,
+            )
+        }
+    }
+
+    private fun resolveMcVersion(): String {
+        return runCatching {
+            //? if >=1.21.11 {
+            SharedConstants.getCurrentVersion().name()
+            //?}
+            //? if <=1.21.4 {
+            /*SharedConstants.getCurrentVersion().name
+            *///?}
+        }.getOrDefault("unknown")
+    }
+
+    private fun resolveModVersion(): String {
+        return runCatching {
+            //? if fabric {
+            FabricLoader.getInstance().getModContainer(VibeTranslateCore.MOD_ID)
+                .map { it.metadata.version.friendlyString }
+                .orElse("0.1.0")
+            //?}
+            //? if neoforge {
+            /*ModList.get().getModContainerById(VibeTranslateCore.MOD_ID)
+                .map { it.modInfo.version.toString() }
+                .orElse("0.1.0")
+            *///?}
+            //? if forge {
+            /*ModList.get().getModContainerById(VibeTranslateCore.MOD_ID)
+                .map { it.modInfo.version.toString() }
+                .orElse("0.1.0")
+            *///?}
+        }.getOrDefault("0.1.0")
     }
 
     private fun onSessionDisconnected() {

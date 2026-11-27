@@ -69,6 +69,7 @@ object InboundChatHook {
         try {
             handleIncomingChatInternal(chatBridge, originalMessage)
         } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("InboundChatHook", t)
             if (!chatHookErrorLogged) {
                 chatHookErrorLogged = true
                 VibeTranslateClient.logger.error("[Vibe Translate] Error in InboundChatHook", t)

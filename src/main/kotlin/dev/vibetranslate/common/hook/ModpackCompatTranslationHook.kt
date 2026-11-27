@@ -52,7 +52,8 @@ object ModpackCompatTranslationHook {
             } else {
                 original
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("ModpackCompat.Component", t)
             return original
         } finally {
             reentrancyGuard.set(false)
@@ -117,7 +118,8 @@ object ModpackCompatTranslationHook {
             } else {
                 original
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("ModpackCompat.Patchouli", t)
             return original
         } finally {
             reentrancyGuard.set(false)

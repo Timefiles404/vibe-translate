@@ -105,6 +105,37 @@ public abstract class ChatScreenMixin extends Screen {
     }
     *///?}
 
+    //? if >=1.21.1 {
+    @Inject(method = "mouseScrolled", at = @At("HEAD"), cancellable = true)
+    private void vibetranslate$onMouseScrolledModern(
+            double mouseX,
+            double mouseY,
+            double scrollX,
+            double scrollY,
+            CallbackInfoReturnable<Boolean> cir
+    ) {
+        if (OutboundChatCapsuleController.INSTANCE.onMouseScrolled(mouseX, mouseY, scrollY)) {
+            cir.setReturnValue(true);
+            cir.cancel();
+        }
+    }
+    //?}
+
+    //? if <=1.20.1 {
+    /*@Inject(method = "mouseScrolled", at = @At("HEAD"), cancellable = true)
+    private void vibetranslate$onMouseScrolledLegacy(
+            double mouseX,
+            double mouseY,
+            double delta,
+            CallbackInfoReturnable<Boolean> cir
+    ) {
+        if (OutboundChatCapsuleController.INSTANCE.onMouseScrolled(mouseX, mouseY, delta)) {
+            cir.setReturnValue(true);
+            cir.cancel();
+        }
+    }
+    *///?}
+
     //? if >=26.2 {
     @Inject(method = "extractRenderState", at = @At("TAIL"))
     private void vibetranslate$onExtractRenderState(
@@ -115,6 +146,7 @@ public abstract class ChatScreenMixin extends Screen {
             CallbackInfo ci
     ) {
         OutboundChatCapsuleController.INSTANCE.renderOverlay(
+                this.input,
                 this.width,
                 this.height,
                 mouseX,
@@ -144,6 +176,7 @@ public abstract class ChatScreenMixin extends Screen {
             CallbackInfo ci
     ) {
         OutboundChatCapsuleController.INSTANCE.renderOverlay(
+                this.input,
                 this.width,
                 this.height,
                 mouseX,

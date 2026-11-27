@@ -83,7 +83,8 @@ object WorldAndHudTranslationHook {
             } else {
                 original
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.Frame", t)
             return original
         } finally {
             reentrancyGuard.set(false)
@@ -130,7 +131,8 @@ object WorldAndHudTranslationHook {
             } else {
                 line
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.Sign", t)
             return line
         } finally {
             reentrancyGuard.set(false)
@@ -168,7 +170,8 @@ object WorldAndHudTranslationHook {
             } else {
                 text
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.TextDisplay", t)
             return text
         } finally {
             reentrancyGuard.set(false)
@@ -207,7 +210,8 @@ object WorldAndHudTranslationHook {
             } else {
                 page
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.BookComponent", t)
             return page
         } finally {
             reentrancyGuard.set(false)
@@ -245,7 +249,8 @@ object WorldAndHudTranslationHook {
             } else {
                 page
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.BookFormatted", t)
             return page
         } finally {
             reentrancyGuard.set(false)
@@ -315,7 +320,8 @@ object WorldAndHudTranslationHook {
             } else {
                 original
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.HudOverlay", t)
             return original
         } finally {
             reentrancyGuard.set(false)

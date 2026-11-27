@@ -1,5 +1,7 @@
 package dev.vibetranslate.core.provider
 
+import dev.vibetranslate.core.diag.DiagnosticsRecorder
+
 data class ManagedProviderSlot(
     val provider: TranslationProvider,
     val circuitBreaker: CircuitBreaker = CircuitBreaker(),
@@ -20,9 +22,10 @@ data class WaterfallTranslationResult(
  */
 class WaterfallTranslationRouter(
     slots: List<ManagedProviderSlot>,
+    private val diagnostics: DiagnosticsRecorder? = null,
 ) {
     // Tier 2 (higher tier) evaluated first while preserving relative priority within each tier
-    private val orderedSlots: List<ManagedProviderSlot> = slots.sortedByDescending { it.provider.tier }
+    val orderedSlots: List<ManagedProviderSlot> = slots.sortedByDescending { it.provider.tier }
 
     suspend fun translateBatch(request: ProviderBatchRequest): WaterfallTranslationResult {
         if (request.texts.isEmpty()) {
@@ -44,21 +47,44 @@ class WaterfallTranslationRouter(
                 continue
             }
 
+            val startNs = System.nanoTime()
             try {
                 val outputs = provider.translateBatch(request)
+                val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
                 if (outputs.size != request.texts.size) {
                     slot.circuitBreaker.recordFailure()
+                    diagnostics?.recordProviderCall(
+                        providerId = provider.id,
+                        success = false,
+                        latencyMs = latencyMs,
+                        error = "size mismatch (${outputs.size} != ${request.texts.size})",
+                        batchSize = request.texts.size,
+                    )
                     errors.add("${provider.id}: size mismatch")
                     continue
                 }
                 slot.circuitBreaker.recordSuccess()
+                diagnostics?.recordProviderCall(
+                    providerId = provider.id,
+                    success = true,
+                    latencyMs = latencyMs,
+                    batchSize = request.texts.size,
+                )
                 return WaterfallTranslationResult(
                     translations = outputs,
                     providerIdUsed = provider.id,
                     tierUsed = provider.tier,
                 )
             } catch (t: Throwable) {
+                val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
                 slot.circuitBreaker.recordFailure()
+                diagnostics?.recordProviderCall(
+                    providerId = provider.id,
+                    success = false,
+                    latencyMs = latencyMs,
+                    error = t.message ?: t::class.java.simpleName,
+                    batchSize = request.texts.size,
+                )
                 errors.add("${provider.id}: ${t.message}")
             }
         }

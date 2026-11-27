@@ -16,9 +16,14 @@ object PlatformInputBridge {
     const val KEY_RETURN: Int = InputConstants.KEY_RETURN
     const val KEY_NUMPAD_ENTER: Int = InputConstants.KEY_NUMPADENTER
     const val KEY_ESCAPE: Int = InputConstants.KEY_ESCAPE
+    const val KEY_BACKSPACE: Int = InputConstants.KEY_BACKSPACE
+    const val KEY_TAB: Int = InputConstants.KEY_TAB
+    const val KEY_UP: Int = InputConstants.KEY_UP
+    const val KEY_DOWN: Int = InputConstants.KEY_DOWN
     const val KEY_1: Int = InputConstants.KEY_1
     const val KEY_2: Int = InputConstants.KEY_2
     const val KEY_3: Int = InputConstants.KEY_3
+    const val KEY_4: Int = InputConstants.KEY_4
 
     fun isAltDown(): Boolean {
         val mc = Minecraft.getInstance() ?: return false

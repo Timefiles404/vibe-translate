@@ -1,17 +1,22 @@
 package dev.vibetranslate.common.ux
 
-import com.mojang.blaze3d.platform.InputConstants
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.hook.InboundChatHook
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
 import dev.vibetranslate.core.auth.AuthEndpoints
 import dev.vibetranslate.core.auth.AuthProviderId
 import dev.vibetranslate.core.auth.LoopbackPkceAuthenticator
+import dev.vibetranslate.core.boundary.BoundaryState
+import dev.vibetranslate.core.diag.DiagnosticsEventCategory
 import dev.vibetranslate.core.model.Languages
 import dev.vibetranslate.core.model.OutboundPolicy
 import dev.vibetranslate.core.model.VibeTone
 import dev.vibetranslate.core.provider.ProviderBatchRequest
 import dev.vibetranslate.core.ux.DraftEscapeHatch
+import dev.vibetranslate.core.ux.SplashCommandCategory
+import dev.vibetranslate.core.ux.SplashCommandEntry
+import dev.vibetranslate.core.ux.SplashCommandId
+import dev.vibetranslate.core.ux.SplashCommandPaletteStateMachine
 import dev.vibetranslate.core.ux.TripleSpaceDetector
 import dev.vibetranslate.core.vibe.FastLanguageDetector
 import dev.vibetranslate.core.vibe.OutboundAction
@@ -26,26 +31,35 @@ import net.minecraft.client.gui.screens.ChatScreen
 import net.minecraft.network.chat.Component
 
 /**
- * Zero-GUI Outbound Chat & PKCE Micro-Interaction Controller:
- * 1. Double-backtick `` ``status `` / `` ``login `` / `` ``logout `` local zero-GUI micro-commands (never sent to server).
- * 2. Single-backtick `` ` `` single-message escape hatch.
- * 3. 450ms sliding-window Triple-Space shortcut (auto-deletes trailing spaces & summons policy + PKCE capsule).
- * 4. Translucent capsule bar directly above chat input (`[1] ALWAYS · [2] CONTEXTUAL · [3] NEVER · [4] ⚡ 升舱`).
+ * In-Place Chat Micro-Interaction & Splash Command Panel Controller:
+ * 1. Single-backtick `` ` `` single-message escape hatch (sends untranslated once).
+ * 2. 450ms sliding-window Triple-Space shortcut -> summons the sleek **Splash Command Panel**:
+ *    - Pre-typed keyword (e.g. `diag` + `Space × 3`) jumps directly to that command so `Enter` runs it immediately.
+ *    - Continuing to type normal chat text right after `Space × 3` auto-hides the panel seamlessly.
+ *    - Pausing, tapping `Space`, or pressing `↑`/`↓` locks the panel open; typing filters commands, `Esc` cancels.
+ * 3. First-conflict Outbound Policy Capsule Bar (`[1] ALWAYS · [2] CONTEXTUAL · [3] NEVER`).
+ * 4. Clickable Developer Mode Quick-Action Toolbar above the chat box when Developer Mode (`dev`) is active.
  */
 object OutboundChatCapsuleController {
 
-    private sealed interface CapsuleAction {
-        data class SelectPolicy(val policy: OutboundPolicy) : CapsuleAction
-        data object TriggerPkceUpgrade : CapsuleAction
+    private sealed interface ClickAction {
+        data class SelectPolicy(val policy: OutboundPolicy) : ClickAction
+        data class ExecuteSplashCommand(val entry: SplashCommandEntry) : ClickAction
+        data object OpenDevPanel : ClickAction
+        data object QuickExportDiag : ClickAction
+        data object QuickToggleTrace : ClickAction
+        data object QuickProbe : ClickAction
+        data object QuickClearCache : ClickAction
+        data object ExitDevMode : ClickAction
     }
 
-    private data class CapsuleHitBox(
-        val action: CapsuleAction,
-        val label: String,
+    private data class HitBox(
+        val action: ClickAction,
         val x1: Int,
         val y1: Int,
         val x2: Int,
         val y2: Int,
+        val hoverIndex: Int = -1,
     )
 
     interface CapsulePainter {
@@ -53,12 +67,16 @@ object OutboundChatCapsuleController {
         fun drawText(font: Font, text: Component, x: Int, y: Int, argb: Int)
     }
 
-    private const val KEY_4: Int = InputConstants.KEY_4
+    private const val MAX_VISIBLE_COMMANDS = 7
 
     private val tripleSpaceDetector = TripleSpaceDetector(windowMillis = 450L)
+    private val palette = SplashCommandPaletteStateMachine(idlePromoteMillis = 380L)
 
     @Volatile
-    private var capsuleVisible: Boolean = false
+    private var activeChatInput: EditBox? = null
+
+    @Volatile
+    private var conflictCapsuleVisible: Boolean = false
 
     @Volatile
     private var interceptedDraftPendingSend: String? = null
@@ -72,20 +90,121 @@ object OutboundChatCapsuleController {
     @Volatile
     private var pkceInProgress: Boolean = false
 
-    private var currentHitBoxes: List<CapsuleHitBox> = emptyList()
+    @Volatile
+    private var suppressNextSpaceCharUntilMs: Long = 0L
+
+    @Volatile
+    private var capturedTokenForEscRestore: String? = null
+
+    @Volatile
+    private var paletteScrollTop: Int = 0
+
+    private var currentHitBoxes: List<HitBox> = emptyList()
+    private var panelBounds: IntArray? = null // [x1, y1, x2, y2]
 
     fun onChatScreenClosed() {
-        capsuleVisible = false
+        activeChatInput = null
+        conflictCapsuleVisible = false
         interceptedDraftPendingSend = null
+        capturedTokenForEscRestore = null
+        paletteScrollTop = 0
         currentHitBoxes = emptyList()
+        panelBounds = null
+        palette.close()
         tripleSpaceDetector.reset()
+    }
+
+    /**
+     * Called from `EditBoxImeMixin#charTyped` before characters reach Minecraft's chat `EditBox`.
+     * Returns `true` when the character is consumed by the Splash Command Panel filter (or stray trigger space).
+     */
+    fun onEditBoxCharTyped(editBox: EditBox, ch: Char): Boolean {
+        if (editBox !== activeChatInput) return false
+
+        val now = System.currentTimeMillis()
+        if (ch == ' ' && now <= suppressNextSpaceCharUntilMs) {
+            return true
+        }
+
+        if (!palette.isOpen) return false
+
+        if (ch == ' ') {
+            // Space is already handled in onKeyPressed; swallow the companion charTyped event
+            return true
+        }
+
+        return when (palette.onCharTyped(ch)) {
+            SplashCommandPaletteStateMachine.CharResult.NOT_OPEN -> false
+            SplashCommandPaletteStateMachine.CharResult.HIDE_AND_PASS_TO_CHAT -> {
+                capturedTokenForEscRestore = null
+                false
+            }
+            SplashCommandPaletteStateMachine.CharResult.CONSUMED_BY_FILTER -> {
+                capturedTokenForEscRestore = null
+                syncScrollToSelection()
+                true
+            }
+        }
     }
 
     fun onKeyPressed(screen: ChatScreen, inputBox: EditBox?, keyCode: Int): Boolean {
         if (inputBox == null) return false
+        activeChatInput = inputBox
 
-        // 1. Capsule active shortcuts: [1] ALWAYS, [2] CONTEXTUAL, [3] NEVER, [4] PKCE Upgrade, [ESC] dismiss
-        if (capsuleVisible) {
+        // 1. Splash Command Panel keyboard handling
+        if (palette.isOpen) {
+            palette.tickAutoPromote()
+            when {
+                keyCode == PlatformInputBridge.KEY_ESCAPE -> {
+                    val restore = capturedTokenForEscRestore
+                    capturedTokenForEscRestore = null
+                    palette.onEscapePressed()
+                    if (!restore.isNullOrEmpty() && inputBox.value.isEmpty()) {
+                        inputBox.value = restore
+                        inputBox.cursorPosition = restore.length
+                    }
+                    return true
+                }
+                keyCode == PlatformInputBridge.KEY_UP -> {
+                    palette.onNavigateUp()
+                    syncScrollToSelection()
+                    return true
+                }
+                keyCode == PlatformInputBridge.KEY_DOWN || keyCode == PlatformInputBridge.KEY_TAB -> {
+                    palette.onNavigateDown()
+                    syncScrollToSelection()
+                    return true
+                }
+                keyCode == PlatformInputBridge.KEY_SPACE -> {
+                    suppressNextSpaceCharUntilMs = System.currentTimeMillis() + 80L
+                    palette.onSpacePressed()
+                    syncScrollToSelection()
+                    return true
+                }
+                keyCode == PlatformInputBridge.KEY_BACKSPACE -> {
+                    val consumed = palette.onBackspacePressed()
+                    if (consumed) {
+                        capturedTokenForEscRestore = null
+                        syncScrollToSelection()
+                    }
+                    return consumed
+                }
+                PlatformInputBridge.isEnterKey(keyCode) -> {
+                    val chosen = palette.confirmSelection()
+                    capturedTokenForEscRestore = null
+                    if (chosen != null) {
+                        executeSplashCommand(screen, inputBox, chosen)
+                        return true
+                    }
+                    return true
+                }
+            }
+            // Other keys (printable chars) flow through to onEditBoxCharTyped where PEEKING hides or FOCUSED filters.
+            return false
+        }
+
+        // 2. First-conflict outbound policy capsule shortcuts: [1], [2], [3], [ESC]
+        if (conflictCapsuleVisible) {
             when (keyCode) {
                 PlatformInputBridge.KEY_1 -> {
                     applyPolicySelection(screen, inputBox, OutboundPolicy.ALWAYS)
@@ -99,23 +218,19 @@ object OutboundChatCapsuleController {
                     applyPolicySelection(screen, inputBox, OutboundPolicy.NEVER)
                     return true
                 }
-                KEY_4 -> {
-                    capsuleVisible = false
-                    startPkceUpgradeFlow(preferredProvider = null)
-                    return true
-                }
                 PlatformInputBridge.KEY_ESCAPE -> {
-                    capsuleVisible = false
+                    conflictCapsuleVisible = false
                     interceptedDraftPendingSend = null
                     return true
                 }
             }
         }
 
-        // 2. 450ms Triple-Space detection (with IME preedit guard)
+        // 3. 450ms Triple-Space detection (with IME preedit guard) -> summon Splash Command Panel!
         if (keyCode == PlatformInputBridge.KEY_SPACE) {
             val imeActive = PlatformInputBridge.isImeComposing(inputBox)
             if (tripleSpaceDetector.onSpacePressed(isImeComposing = imeActive)) {
+                suppressNextSpaceCharUntilMs = System.currentTimeMillis() + 80L
                 val currentVal = inputBox.value
                 val cursor = inputBox.cursorPosition
                 val (cleaned, newCursor) = tripleSpaceDetector.stripMisTypedSpaces(currentVal, cursor, maxSpaces = 3)
@@ -123,13 +238,22 @@ object OutboundChatCapsuleController {
                     inputBox.value = cleaned
                     inputBox.cursorPosition = newCursor
                 }
-                capsuleVisible = true
+                conflictCapsuleVisible = false
+                val outcome = palette.openFromTripleSpace(cleaned)
+                paletteScrollTop = 0
+                if (outcome.matchedPreTypedCommand) {
+                    capturedTokenForEscRestore = outcome.capturedToken
+                    inputBox.value = ""
+                    inputBox.cursorPosition = 0
+                } else {
+                    capturedTokenForEscRestore = null
+                }
                 return true
             }
             return false
         }
 
-        // 3. Enter submission interception
+        // 4. Enter submission interception
         if (PlatformInputBridge.isEnterKey(keyCode)) {
             tripleSpaceDetector.reset()
             return handleEnterSubmission(screen, inputBox)
@@ -139,92 +263,426 @@ object OutboundChatCapsuleController {
         return false
     }
 
-    fun onMouseClicked(screen: ChatScreen, inputBox: EditBox?, mouseX: Double, mouseY: Double, button: Int): Boolean {
-        if (!capsuleVisible || button != 0 || inputBox == null) return false
+    fun onMouseScrolled(mouseX: Double, mouseY: Double, deltaY: Double): Boolean {
+        if (!palette.isOpen) return false
+        val bounds = panelBounds ?: return false
         val mx = mouseX.toInt()
         val my = mouseY.toInt()
-        val hit = currentHitBoxes.firstOrNull { box ->
+        if (mx !in bounds[0]..bounds[2] || my !in bounds[1]..bounds[3]) return false
+
+        if (deltaY > 0.0) {
+            palette.onNavigateUp()
+        } else if (deltaY < 0.0) {
+            palette.onNavigateDown()
+        }
+        syncScrollToSelection()
+        return true
+    }
+
+    fun onMouseClicked(screen: ChatScreen, inputBox: EditBox?, mouseX: Double, mouseY: Double, button: Int): Boolean {
+        if (inputBox != null) activeChatInput = inputBox
+        if (button != 0 || inputBox == null) return false
+
+        val mx = mouseX.toInt()
+        val my = mouseY.toInt()
+        val hit = currentHitBoxes.lastOrNull { box ->
             mx in box.x1..box.x2 && my in box.y1..box.y2
-        } ?: return false
+        }
+
+        if (hit == null) {
+            // Clicking outside the Splash Command Panel dismisses it cleanly
+            if (palette.isOpen) {
+                val bounds = panelBounds
+                if (bounds == null || mx !in bounds[0]..bounds[2] || my !in bounds[1]..bounds[3]) {
+                    palette.close()
+                    capturedTokenForEscRestore = null
+                }
+            }
+            return false
+        }
 
         when (val act = hit.action) {
-            is CapsuleAction.SelectPolicy -> applyPolicySelection(screen, inputBox, act.policy)
-            CapsuleAction.TriggerPkceUpgrade -> {
-                capsuleVisible = false
-                startPkceUpgradeFlow(preferredProvider = null)
+            is ClickAction.SelectPolicy -> applyPolicySelection(screen, inputBox, act.policy)
+            is ClickAction.ExecuteSplashCommand -> {
+                palette.close()
+                capturedTokenForEscRestore = null
+                executeSplashCommand(screen, inputBox, act.entry)
+            }
+            ClickAction.OpenDevPanel -> {
+                palette.close()
+                DeveloperDiagnosticsScreen.openOnMainThread()
+            }
+            ClickAction.QuickExportDiag -> {
+                palette.close()
+                triggerExportDiagnosticsAndReveal()
+            }
+            ClickAction.QuickToggleTrace -> toggleLiveTrace()
+            ClickAction.QuickProbe -> triggerConnectivityProbe()
+            ClickAction.QuickClearCache -> {
+                ClientSessionRuntime.clearAllVolatileCaches()
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 已清空 L1 内存缓存与资源包覆盖。").withStyle(ChatFormatting.GREEN),
+                )
+            }
+            ClickAction.ExitDevMode -> {
+                ClientSessionRuntime.developerModeEnabled = false
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 已退出开发者模式。").withStyle(ChatFormatting.GRAY),
+                )
             }
         }
         return true
     }
 
     fun renderOverlay(
+        inputBox: EditBox?,
         screenWidth: Int,
         screenHeight: Int,
         mouseX: Int,
         mouseY: Int,
         painter: CapsulePainter,
     ) {
+        if (inputBox != null) activeChatInput = inputBox
         val mc = Minecraft.getInstance()
         val font = mc.font ?: return
 
+        val boxes = ArrayList<HitBox>()
+        panelBounds = null
+
+        var anchorBottomY = screenHeight - 16
+
+        // 1. Developer Mode Clickable Quick-Action Toolbar (always right above chat input when Dev Mode is ON)
+        if (ClientSessionRuntime.developerModeEnabled) {
+            anchorBottomY = renderDeveloperQuickBar(font, screenWidth, anchorBottomY, mouseX, mouseY, painter, boxes) - 3
+        }
+
+        // 2. Translating status pill (if active and no panel/capsule open)
         val status = translatingStatusText
-        if (!capsuleVisible && status == null) return
-
-        val barBottom = screenHeight - 16
-        val barTop = barBottom - 15
-        val leftX = 4
-
-        if (status != null && !capsuleVisible) {
-            val comp = Component.literal(status)
-            val width = font.width(comp) + 12
-            painter.fillRect(leftX, barTop, leftX + width, barBottom, 0xCC12161F.toInt())
-            painter.drawText(font, comp, leftX + 6, barTop + 4, 0xFF7DD3FC.toInt())
+        if (status != null && !palette.isOpen && !conflictCapsuleVisible) {
+            val comp = Component.literal("✦ $status")
+            val w = font.width(comp) + 14
+            val barTop = anchorBottomY - 15
+            painter.fillRect(4, barTop, 4 + w, anchorBottomY, 0xD80D1522.toInt())
+            painter.fillRect(4, barTop, 4 + w, barTop + 1, 0xAA38BDF8.toInt())
+            painter.drawText(font, comp, 10, barTop + 4, 0xFF7DD3FC.toInt())
+            currentHitBoxes = boxes
             return
         }
 
+        // 3. Triple-Space Splash Command Panel (polished translucent command palette)
+        if (palette.isOpen) {
+            palette.tickAutoPromote()
+            renderSplashCommandPanel(font, screenWidth, anchorBottomY, mouseX, mouseY, painter, boxes)
+            currentHitBoxes = boxes
+            return
+        }
+
+        // 4. First-conflict Outbound Policy Capsule Bar (minimal inline 3-choice bar)
+        if (conflictCapsuleVisible) {
+            renderConflictPolicyCapsule(font, screenWidth, anchorBottomY, mouseX, mouseY, painter, boxes)
+        }
+
+        currentHitBoxes = boxes
+    }
+
+    private fun renderDeveloperQuickBar(
+        font: Font,
+        screenWidth: Int,
+        barBottom: Int,
+        mouseX: Int,
+        mouseY: Int,
+        painter: CapsulePainter,
+        boxes: MutableList<HitBox>,
+    ): Int {
+        val barTop = barBottom - 15
+        val leftX = 4
+        val traceOn = ClientSessionRuntime.diagnostics.liveTraceEnabled
+        val probeBusy = ClientSessionRuntime.probeInProgress
+
+        val devButtons: List<Triple<ClickAction, String, Boolean>> = listOf(
+            Triple(ClickAction.OpenDevPanel, "⌘ Dev面板", true),
+            Triple(ClickAction.QuickExportDiag, "📄 导出诊断", false),
+            Triple(ClickAction.QuickToggleTrace, if (traceOn) "◉ Trace:ON" else "○ Trace", traceOn),
+            Triple(ClickAction.QuickProbe, if (probeBusy) "⚡ 探测中..." else "⚡ 探测", false),
+            Triple(ClickAction.QuickClearCache, "↺ 清缓存", false),
+            Triple(ClickAction.ExitDevMode, "✕", false),
+        )
+
+        val badgeText = "DEV"
+        val badgeW = font.width(badgeText) + 8
+        var totalW = badgeW + 6
+        for ((_, label, _) in devButtons) {
+            totalW += font.width(label) + 12
+        }
+        val rightX = (leftX + totalW + 4).coerceAtMost(screenWidth - 4)
+
+        painter.fillRect(leftX, barTop, rightX, barBottom, 0xDD0B1220.toInt())
+        painter.fillRect(leftX, barTop, rightX, barTop + 1, 0x88F59E0B.toInt())
+
+        // Amber DEV badge
+        painter.fillRect(leftX + 3, barTop + 2, leftX + 3 + badgeW, barBottom - 2, 0xFF92400E.toInt())
+        painter.drawText(font, Component.literal(badgeText), leftX + 7, barTop + 4, 0xFFFDE68A.toInt())
+
+        var cx = leftX + badgeW + 7
+        for ((action, label, highlighted) in devButtons) {
+            val pw = font.width(label) + 8
+            if (cx + pw > rightX - 2) break
+            val hovered = mouseX in cx..(cx + pw) && mouseY in barTop..barBottom
+            val bg = when {
+                hovered -> 0xCC0284C7.toInt()
+                highlighted -> 0x881D4ED8.toInt()
+                else -> 0x551E293B.toInt()
+            }
+            val fg = when {
+                hovered -> 0xFFFFFFFF.toInt()
+                highlighted -> 0xFF93C5FD.toInt()
+                else -> 0xFFCBD5E1.toInt()
+            }
+            painter.fillRect(cx, barTop + 2, cx + pw, barBottom - 2, bg)
+            painter.drawText(font, Component.literal(label), cx + 4, barTop + 4, fg)
+            boxes.add(HitBox(action, cx, barTop, cx + pw, barBottom))
+            cx += pw + 4
+        }
+
+        return barTop
+    }
+
+    private fun renderSplashCommandPanel(
+        font: Font,
+        screenWidth: Int,
+        anchorBottomY: Int,
+        mouseX: Int,
+        mouseY: Int,
+        painter: CapsulePainter,
+        boxes: MutableList<HitBox>,
+    ) {
+        val elapsedMs = (System.currentTimeMillis() - palette.openedAtMillis).coerceIn(0L, 120L)
+        val t = elapsedMs / 120.0f
+        val easeOut = 1.0f - (1.0f - t) * (1.0f - t)
+        val slideOffset = ((1.0f - easeOut) * 7.0f).toInt()
+
+        val items = palette.filteredCommands
+        val visibleCount = items.size.coerceIn(1, MAX_VISIBLE_COMMANDS)
+        val headerH = 22
+        val rowH = 20
+        val footerH = 15
+        val panelW = 336.coerceAtMost(screenWidth - 12).coerceAtLeast(220)
+        val panelH = headerH + visibleCount * rowH + footerH + 4
+
+        val x1 = 6
+        val y2 = (anchorBottomY - 2 + slideOffset).coerceAtMost(anchorBottomY + 6)
+        val y1 = (y2 - panelH).coerceAtLeast(6)
+        val x2 = x1 + panelW
+        panelBounds = intArrayOf(x1, y1, x2, y2)
+
+        // Drop shadow + outer subtle frame + deep glass slate body
+        painter.fillRect(x1 - 2, y1 + 2, x2 + 3, y2 + 3, 0x55000000)
+        painter.fillRect(x1 - 1, y1 - 1, x2 + 1, y2 + 1, 0xCC293B54.toInt())
+        painter.fillRect(x1, y1, x2, y2, 0xEE0B111E.toInt())
+
+        // Dual-tone top accent stripe (Sky -> Indigo)
+        val midX = x1 + panelW / 2
+        painter.fillRect(x1, y1, midX, y1 + 2, 0xFF38BDF8.toInt())
+        painter.fillRect(midX, y1, x2, y1 + 2, 0xFF818CF8.toInt())
+
+        // Header bar
+        painter.fillRect(x1, y1 + 2, x2, y1 + headerH, 0xDD111A2B.toInt())
+        painter.fillRect(x1, y1 + headerH, x2, y1 + headerH + 1, 0x881E293B.toInt())
+
+        val titleText = if (palette.filterQuery.isNotEmpty()) {
+            "✦ Vibe  > ${palette.filterQuery}_"
+        } else if (palette.mode == SplashCommandPaletteStateMachine.Mode.PEEKING) {
+            "✦ Vibe Command"
+        } else {
+            "✦ Vibe  > 输入筛选..."
+        }
+        val titleColor = if (palette.filterQuery.isNotEmpty()) 0xFF7DD3FC.toInt() else 0xFFF1F5F9.toInt()
+        painter.drawText(font, Component.literal(trimToWidth(font, titleText, panelW - 115)), x1 + 8, y1 + 8, titleColor)
+
+        // Live boundary & Jev status pills on the right of the header
+        val boundary = ClientSessionRuntime.activeDynamicBoundary()
+        val hasJev = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null
+        val boundaryBadge = when (boundary.state) {
+            BoundaryState.ACTIVE -> "ACTIVE·${boundary.dominantLanguage}"
+            BoundaryState.DORMANT -> "DORMANT"
+            BoundaryState.PROBING -> "PROBING"
+        }
+        val boundaryColor = when (boundary.state) {
+            BoundaryState.ACTIVE -> 0xFF4ADE80.toInt()
+            BoundaryState.DORMANT -> 0xFF94A3B8.toInt()
+            BoundaryState.PROBING -> 0xFFFBBF24.toInt()
+        }
+        val statusPill = if (hasJev) "⚡Jev · $boundaryBadge" else boundaryBadge
+        val statusW = font.width(statusPill)
+        val pillX1 = x2 - statusW - 12
+        painter.fillRect(pillX1, y1 + 5, x2 - 6, y1 + headerH - 4, 0x88162338.toInt())
+        painter.drawText(font, Component.literal(statusPill), pillX1 + 3, y1 + 8, boundaryColor)
+
+        // Command list body
+        val listTop = y1 + headerH + 2
+        if (items.isEmpty()) {
+            painter.drawText(
+                font,
+                Component.literal("没有匹配「${palette.filterQuery}」的指令 — 按 Backspace 修改或 Esc 关闭"),
+                x1 + 10,
+                listTop + 6,
+                0xFF94A3B8.toInt(),
+            )
+        } else {
+            syncScrollToSelection()
+            val endIdx = (paletteScrollTop + MAX_VISIBLE_COMMANDS).coerceAtMost(items.size)
+            val currentPolicy = boundary.outboundPolicy
+            val hasOr = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.OPENROUTER) != null
+            val traceOn = ClientSessionRuntime.diagnostics.liveTraceEnabled
+
+            for (i in paletteScrollTop until endIdx) {
+                val entry = items[i]
+                val rowIdx = i - paletteScrollTop
+                val ry1 = listTop + rowIdx * rowH
+                val ry2 = ry1 + rowH - 1
+                val hovered = mouseX in (x1 + 2)..(x2 - 2) && mouseY in ry1..ry2
+                if (hovered && palette.selectedIndex != i) {
+                    palette.onHoverIndex(i)
+                }
+                val selected = i == palette.selectedIndex
+
+                if (selected) {
+                    painter.fillRect(x1 + 3, ry1, x2 - 3, ry2, 0xDD172E4E.toInt())
+                    painter.fillRect(x1 + 3, ry1, x1 + 5, ry2, 0xFF38BDF8.toInt())
+                } else if (hovered) {
+                    painter.fillRect(x1 + 3, ry1, x2 - 3, ry2, 0x661E293B)
+                }
+
+                // Category-colored glyph
+                val glyphColor = when (entry.category) {
+                    SplashCommandCategory.DEV -> 0xFF38BDF8.toInt()
+                    SplashCommandCategory.POLICY -> 0xFF4ADE80.toInt()
+                    SplashCommandCategory.AUTH -> 0xFFC084FC.toInt()
+                }
+                painter.drawText(font, Component.literal(entry.glyph), x1 + 9, ry1 + 3, glyphColor)
+
+                // Right-side dynamic status chip (e.g. ● 当前 / ON / 已连接) + keyword tag
+                val stateTag: Pair<String, Int>? = when (entry.id) {
+                    SplashCommandId.POLICY_ALWAYS -> if (currentPolicy == OutboundPolicy.ALWAYS) "● 当前" to 0xFF4ADE80.toInt() else null
+                    SplashCommandId.POLICY_CONTEXTUAL -> if (currentPolicy == OutboundPolicy.CONTEXTUAL) "● 当前" to 0xFF4ADE80.toInt() else null
+                    SplashCommandId.POLICY_NEVER -> if (currentPolicy == OutboundPolicy.NEVER) "● 当前" to 0xFF4ADE80.toInt() else null
+                    SplashCommandId.TOGGLE_TRACE -> if (traceOn) "ON" to 0xFF4ADE80.toInt() else "OFF" to 0xFF64748B.toInt()
+                    SplashCommandId.DEV_PANEL -> if (ClientSessionRuntime.developerModeEnabled) "DEV" to 0xFFFBBF24.toInt() else null
+                    SplashCommandId.LOGIN_TOKENDANCE -> if (hasJev) "已连接" to 0xFF4ADE80.toInt() else "免费" to 0xFFC084FC.toInt()
+                    SplashCommandId.LOGIN_OPENROUTER -> if (hasOr) "已连接" to 0xFF4ADE80.toInt() else ":free" to 0xFF94A3B8.toInt()
+                    else -> null
+                }
+
+                var rightCursor = x2 - 7
+                val kwChip = entry.keyword
+                val kwW = font.width(kwChip) + 6
+                painter.fillRect(rightCursor - kwW, ry1 + 2, rightCursor, ry1 + 11, 0x881E293B.toInt())
+                painter.drawText(
+                    font,
+                    Component.literal(kwChip),
+                    rightCursor - kwW + 3,
+                    ry1 + 3,
+                    if (selected) 0xFFBAE6FD.toInt() else 0xFF94A3B8.toInt(),
+                )
+                rightCursor -= kwW + 4
+
+                if (stateTag != null) {
+                    val tagW = font.width(stateTag.first) + 6
+                    painter.fillRect(rightCursor - tagW, ry1 + 2, rightCursor, ry1 + 11, 0x660F172A)
+                    painter.drawText(font, Component.literal(stateTag.first), rightCursor - tagW + 3, ry1 + 3, stateTag.second)
+                    rightCursor -= tagW + 4
+                }
+
+                // Command Title (line 1) & Muted Subtitle (line 2)
+                val titleMaxW = (rightCursor - (x1 + 22)).coerceAtLeast(60)
+                painter.drawText(
+                    font,
+                    Component.literal(trimToWidth(font, entry.title, titleMaxW)),
+                    x1 + 22,
+                    ry1 + 2,
+                    if (selected) 0xFFFFFFFF.toInt() else 0xFFE2E8F0.toInt(),
+                )
+                painter.drawText(
+                    font,
+                    Component.literal(trimToWidth(font, entry.subtitle, panelW - 30)),
+                    x1 + 22,
+                    ry1 + 11,
+                    if (selected) 0xFF93C5FD.toInt() else 0xFF64748B.toInt(),
+                )
+
+                boxes.add(HitBox(ClickAction.ExecuteSplashCommand(entry), x1 + 3, ry1, x2 - 3, ry2, hoverIndex = i))
+            }
+        }
+
+        // Footer bar
+        val footerTop = y2 - footerH
+        painter.fillRect(x1, footerTop, x2, footerTop + 1, 0x881E293B.toInt())
+        painter.fillRect(x1, footerTop + 1, x2, y2, 0xDD090E19.toInt())
+        val footerHint = if (palette.mode == SplashCommandPaletteStateMachine.Mode.PEEKING) {
+            "继续打字自动隐藏 · 停顿/空格锁定 · ↑↓选择 · Esc取消"
+        } else {
+            "↑↓ 选择  Enter 执行  键入筛选  Esc 取消"
+        }
+        painter.drawText(
+            font,
+            Component.literal(trimToWidth(font, footerHint, panelW - 44)),
+            x1 + 8,
+            footerTop + 4,
+            0xFF64748B.toInt(),
+        )
+        if (items.isNotEmpty()) {
+            val counter = "${palette.selectedIndex + 1}/${items.size}"
+            val cw = font.width(counter)
+            painter.drawText(font, Component.literal(counter), x2 - cw - 8, footerTop + 4, 0xFF94A3B8.toInt())
+        }
+    }
+
+    private fun renderConflictPolicyCapsule(
+        font: Font,
+        screenWidth: Int,
+        barBottom: Int,
+        mouseX: Int,
+        mouseY: Int,
+        painter: CapsulePainter,
+        boxes: MutableList<HitBox>,
+    ) {
+        val barTop = barBottom - 15
+        val leftX = 4
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
         val currentPolicy = boundary.outboundPolicy
-        val hasTier2 = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null ||
-            ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.OPENROUTER) != null
 
         val promptComp = Component.literal("等等，你需不需要翻译？ ")
-        val upgradeLabel = if (hasTier2) "[4] ⚡ 已升舱" else "[4] ⚡ 升舱"
-        val items: List<Pair<CapsuleAction, String>> = listOf(
-            CapsuleAction.SelectPolicy(OutboundPolicy.ALWAYS) to "[1] 这个服都翻译",
-            CapsuleAction.SelectPolicy(OutboundPolicy.CONTEXTUAL) to "[2] 看情况翻译",
-            CapsuleAction.SelectPolicy(OutboundPolicy.NEVER) to "[3] 都不翻译",
-            CapsuleAction.TriggerPkceUpgrade to upgradeLabel,
+        val items = listOf(
+            OutboundPolicy.ALWAYS to "[1] 这个服都翻译",
+            OutboundPolicy.CONTEXTUAL to "[2] 看情况翻译",
+            OutboundPolicy.NEVER to "[3] 都不翻译",
         )
 
         val paddingX = 6
         var cursorX = leftX + paddingX
         val promptWidth = font.width(promptComp)
-        val boxes = ArrayList<CapsuleHitBox>(items.size)
-
         var totalWidth = paddingX + promptWidth + 4
         for ((_, label) in items) {
             totalWidth += font.width(label) + 12
         }
         val rightX = (leftX + totalWidth + paddingX).coerceAtMost(screenWidth - 4)
 
-        painter.fillRect(leftX, barTop, rightX, barBottom, 0xD811151C.toInt())
-        painter.fillRect(leftX, barTop, rightX, barTop + 1, 0x8838BDF8.toInt())
-
+        painter.fillRect(leftX, barTop, rightX, barBottom, 0xE00E1420.toInt())
+        painter.fillRect(leftX, barTop, rightX, barTop + 1, 0xAA38BDF8.toInt())
         painter.drawText(font, promptComp, cursorX, barTop + 4, 0xFFE2E8F0.toInt())
         cursorX += promptWidth + 4
 
-        for ((action, label) in items) {
+        for ((policy, label) in items) {
             val pillW = font.width(label) + 8
             val pillX1 = cursorX
             val pillX2 = cursorX + pillW
             val hovered = mouseX in pillX1..pillX2 && mouseY in barTop..barBottom
-            val selected = (action is CapsuleAction.SelectPolicy && currentPolicy == action.policy) ||
-                (action is CapsuleAction.TriggerPkceUpgrade && hasTier2)
+            val selected = currentPolicy == policy
 
             val pillBg = when {
-                hovered -> 0xAA2563EB.toInt()
-                selected -> 0x661D4ED8.toInt()
-                else -> 0x44262D3B.toInt()
+                hovered -> 0xCC0284C7.toInt()
+                selected -> 0x881D4ED8.toInt()
+                else -> 0x55262D3B.toInt()
             }
             val textColor = when {
                 hovered -> 0xFFFFFFFF.toInt()
@@ -234,11 +692,141 @@ object OutboundChatCapsuleController {
 
             painter.fillRect(pillX1, barTop + 2, pillX2, barBottom - 2, pillBg)
             painter.drawText(font, Component.literal(label), pillX1 + 4, barTop + 4, textColor)
-            boxes.add(CapsuleHitBox(action, label, pillX1, barTop, pillX2, barBottom))
+            boxes.add(HitBox(ClickAction.SelectPolicy(policy), pillX1, barTop, pillX2, barBottom))
             cursorX = pillX2 + 4
         }
+    }
 
-        currentHitBoxes = boxes
+    private fun executeSplashCommand(screen: ChatScreen, inputBox: EditBox, entry: SplashCommandEntry) {
+        ClientSessionRuntime.diagnostics.recordEvent(
+            category = DiagnosticsEventCategory.UX,
+            level = "INFO",
+            summary = "Splash command executed: ${entry.keyword}",
+        )
+        when (entry.id) {
+            SplashCommandId.DEV_PANEL -> {
+                ClientSessionRuntime.developerModeEnabled = true
+                DeveloperDiagnosticsScreen.openOnMainThread()
+            }
+            SplashCommandId.EXPORT_DIAG -> {
+                triggerExportDiagnosticsAndReveal()
+            }
+            SplashCommandId.PROBE_NET -> {
+                triggerConnectivityProbe()
+            }
+            SplashCommandId.TOGGLE_TRACE -> {
+                toggleLiveTrace()
+            }
+            SplashCommandId.SHOW_STATUS -> {
+                postStatusSummary()
+            }
+            SplashCommandId.POLICY_ALWAYS -> {
+                applyPolicySelection(screen, inputBox, OutboundPolicy.ALWAYS)
+            }
+            SplashCommandId.POLICY_CONTEXTUAL -> {
+                applyPolicySelection(screen, inputBox, OutboundPolicy.CONTEXTUAL)
+            }
+            SplashCommandId.POLICY_NEVER -> {
+                applyPolicySelection(screen, inputBox, OutboundPolicy.NEVER)
+            }
+            SplashCommandId.LOGIN_TOKENDANCE -> {
+                startPkceUpgradeFlow(AuthProviderId.TOKENDANCE)
+            }
+            SplashCommandId.LOGIN_OPENROUTER -> {
+                startPkceUpgradeFlow(AuthProviderId.OPENROUTER)
+            }
+            SplashCommandId.LOGOUT_AUTH -> {
+                ClientSessionRuntime.credentialStore.removeCredential(AuthProviderId.TOKENDANCE)
+                ClientSessionRuntime.credentialStore.removeCredential(AuthProviderId.OPENROUTER)
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 已清除本地 PKCE 登录凭证，回退至免登录 Tier 1 免费翻译源。")
+                        .withStyle(ChatFormatting.GRAY),
+                )
+            }
+            SplashCommandId.CLEAR_CACHE -> {
+                ClientSessionRuntime.clearAllVolatileCaches()
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 已清空 L1 内存翻译缓存与资源包覆盖。").withStyle(ChatFormatting.GREEN),
+                )
+            }
+        }
+    }
+
+    private fun triggerExportDiagnosticsAndReveal() {
+        InboundChatHook.postInternalSystemNotice(
+            Component.literal("[Vibe] 正在生成脱敏诊断报告并打开文件夹...").withStyle(ChatFormatting.AQUA),
+        )
+        ClientSessionRuntime.exportDiagnosticsReportAsync(revealInOs = true) { path, revealed, err ->
+            if (path != null) {
+                val hint = if (revealed) "（已在资源管理器/访达中高亮定位）" else "（请手动打开该目录）"
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 诊断报告已导出：$path $hint").withStyle(ChatFormatting.GREEN),
+                )
+            } else {
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 导出诊断报告失败：${err ?: "未知错误"}").withStyle(ChatFormatting.RED),
+                )
+            }
+        }
+    }
+
+    private fun triggerConnectivityProbe() {
+        if (ClientSessionRuntime.probeInProgress) {
+            InboundChatHook.postInternalSystemNotice(
+                Component.literal("[Vibe] 正在执行连通性探测，请稍候...").withStyle(ChatFormatting.YELLOW),
+            )
+            return
+        }
+        InboundChatHook.postInternalSystemNotice(
+            Component.literal("[Vibe] 开始探测代理、Bilibili 9B、Edge、Google 与词元跳动...").withStyle(ChatFormatting.AQUA),
+        )
+        ClientSessionRuntime.runConnectivityProbeAsync { results ->
+            for (pr in results) {
+                val icon = if (pr.ok) "✓" else "✕"
+                val color = if (pr.ok) ChatFormatting.GREEN else ChatFormatting.RED
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe Probe] $icon ${pr.target} (${pr.latencyMs}ms): ${pr.detail}").withStyle(color),
+                )
+            }
+        }
+    }
+
+    private fun toggleLiveTrace() {
+        val next = !ClientSessionRuntime.diagnostics.liveTraceEnabled
+        ClientSessionRuntime.diagnostics.liveTraceEnabled = next
+        ClientSessionRuntime.diagnostics.recordEvent(
+            category = DiagnosticsEventCategory.UX,
+            level = "INFO",
+            summary = "Live trace ${if (next) "ENABLED" else "DISABLED"}",
+        )
+        val msg = if (next) {
+            "[Vibe] 已开启实时链路 Trace 日志（可在 logs/latest.log 或开发者面板实时查看）。"
+        } else {
+            "[Vibe] 已关闭实时链路 Trace 日志。"
+        }
+        InboundChatHook.postInternalSystemNotice(
+            Component.literal(msg).withStyle(if (next) ChatFormatting.GREEN else ChatFormatting.GRAY),
+        )
+    }
+
+    private fun postStatusSummary() {
+        val env = ClientSessionRuntime.buildEnvironmentSnapshot()
+        val b = env.activeBoundary
+        val msg = "[Vibe] 界限=${b.boundaryId} | 状态=${b.state} | 主导=${b.dominantLanguage} | " +
+            "画像=${env.preferredLanguage} | 策略=${b.outboundPolicy} | L1=${env.l1Entries} | " +
+            "代理=${env.detectedProxy} | 词元跳动Jev=${env.tokenDanceConnected} | OpenRouter=${env.openRouterConnected}"
+        InboundChatHook.postInternalSystemNotice(Component.literal(msg).withStyle(ChatFormatting.AQUA))
+    }
+
+    private fun syncScrollToSelection() {
+        val idx = palette.selectedIndex
+        if (idx < paletteScrollTop) {
+            paletteScrollTop = idx
+        } else if (idx >= paletteScrollTop + MAX_VISIBLE_COMMANDS) {
+            paletteScrollTop = idx - MAX_VISIBLE_COMMANDS + 1
+        }
+        val maxTop = (palette.filteredCommands.size - MAX_VISIBLE_COMMANDS).coerceAtLeast(0)
+        paletteScrollTop = paletteScrollTop.coerceIn(0, maxTop)
     }
 
     private fun handleEnterSubmission(screen: ChatScreen, inputBox: EditBox): Boolean {
@@ -251,14 +839,6 @@ object OutboundChatCapsuleController {
         val trimmed = rawDraft.trim()
         if (trimmed.isEmpty() || trimmed.startsWith("/")) {
             return false
-        }
-
-        // 0. Double-backtick local Zero-GUI micro-commands (``status, ``login, ``logout) — never sent to server!
-        if (trimmed.startsWith("``")) {
-            handleLocalMicroCommand(trimmed.removePrefix("``").trim())
-            inputBox.value = ""
-            closeChatScreen()
-            return true
         }
 
         // 1. Single-backtick escape hatch (`message -> strip prefix and send untranslated once)
@@ -290,7 +870,7 @@ object OutboundChatCapsuleController {
             OutboundPolicy.NEVER -> false
             OutboundPolicy.UNSET -> {
                 interceptedDraftPendingSend = trimmed
-                capsuleVisible = true
+                conflictCapsuleVisible = true
                 true
             }
             OutboundPolicy.ALWAYS -> {
@@ -306,45 +886,6 @@ object OutboundChatCapsuleController {
             OutboundPolicy.CONTEXTUAL -> {
                 evaluateContextualAndDispatch(trimmed, draftDetection.language, dominantLang, screen)
                 true
-            }
-        }
-    }
-
-    private fun handleLocalMicroCommand(cmdLine: String) {
-        val parts = cmdLine.lowercase().split(Regex("""\s+""")).filter { it.isNotEmpty() }
-        val action = parts.firstOrNull() ?: "status"
-        when (action) {
-            "status" -> {
-                val b = ClientSessionRuntime.activeDynamicBoundary()
-                val userLang = ClientSessionRuntime.profiler.preferredLanguage()
-                val td = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null
-                val or = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.OPENROUTER) != null
-                val msg = "[Vibe] 界限=${b.key.id} | 状态=${b.state} | 主导语种=${b.dominantLanguage} | " +
-                    "画像=$userLang | 发言策略=${b.outboundPolicy} | L1=${ClientSessionRuntime.l1Cache.size()} | " +
-                    "PKCE=(词元跳动Jev:$td, OpenRouter免费池:$or)"
-                InboundChatHook.postInternalSystemNotice(Component.literal(msg).withStyle(ChatFormatting.AQUA))
-            }
-            "login", "auth" -> {
-                val target = when (parts.getOrNull(1)) {
-                    "tokendance", "td" -> AuthProviderId.TOKENDANCE
-                    "openrouter", "or" -> AuthProviderId.OPENROUTER
-                    else -> null
-                }
-                startPkceUpgradeFlow(target)
-            }
-            "logout" -> {
-                ClientSessionRuntime.credentialStore.removeCredential(AuthProviderId.TOKENDANCE)
-                ClientSessionRuntime.credentialStore.removeCredential(AuthProviderId.OPENROUTER)
-                InboundChatHook.postInternalSystemNotice(
-                    Component.literal("[Vibe] 已清除本地 PKCE 登录凭证，回退至免登录 Tier 1 翻译源。")
-                        .withStyle(ChatFormatting.GRAY),
-                )
-            }
-            else -> {
-                InboundChatHook.postInternalSystemNotice(
-                    Component.literal("[Vibe] 可用本地微口令：``status（查看界限） | ``login [openrouter|tokendance]（PKCE升舱） | ``logout")
-                        .withStyle(ChatFormatting.GRAY),
-                )
             }
         }
     }
@@ -369,9 +910,8 @@ object OutboundChatCapsuleController {
 
         if (!chosenConfig.isConfigured) {
             InboundChatHook.postInternalSystemNotice(
-                Component.literal(
-                    "[Vibe] ${chosenConfig.displayName} OAuth client_id 尚未配置，可使用 ``login openrouter 或继续使用内置免登录 Bilibili 引擎。",
-                ).withStyle(ChatFormatting.YELLOW),
+                Component.literal("[Vibe] ${chosenConfig.displayName} OAuth 端点尚未配置，可继续使用内置免登录翻译源。")
+                    .withStyle(ChatFormatting.YELLOW),
             )
             return
         }
@@ -389,8 +929,13 @@ object OutboundChatCapsuleController {
                 }
                 when (outcome) {
                     is LoopbackPkceAuthenticator.AuthOutcome.Success -> {
+                        ClientSessionRuntime.diagnostics.recordEvent(
+                            category = DiagnosticsEventCategory.AUTH,
+                            level = "INFO",
+                            summary = "PKCE connected: ${chosenConfig.providerId}",
+                        )
                         val readyText = if (chosenConfig.providerId == AuthProviderId.TOKENDANCE) {
-                            "[Vibe] 已连接词元跳动，System 1 (ateve-jev-v1 / bocha-jev-v1) 免费氛围决策已激活（正文翻译保持全免费源，绝不偷扣付费额度）！"
+                            "[Vibe] 已连接词元跳动，System 1 (ateve-jev-v1 / bocha-jev-v1) 免费氛围决策已激活（正文翻译保持全免费源，绝不扣费）！"
                         } else {
                             "[Vibe] 已成功连接 ${chosenConfig.displayName} 免费润色通道！"
                         }
@@ -400,11 +945,17 @@ object OutboundChatCapsuleController {
                     }
                     is LoopbackPkceAuthenticator.AuthOutcome.EndpointNotConfigured -> {
                         InboundChatHook.postInternalSystemNotice(
-                            Component.literal("[Vibe] ${outcome.providerName} OAuth 端点尚未在 AuthEndpoints.kt 配置。")
+                            Component.literal("[Vibe] ${outcome.providerName} OAuth 端点尚未配置。")
                                 .withStyle(ChatFormatting.YELLOW),
                         )
                     }
                     is LoopbackPkceAuthenticator.AuthOutcome.Failed -> {
+                        ClientSessionRuntime.diagnostics.recordEvent(
+                            category = DiagnosticsEventCategory.AUTH,
+                            level = "WARN",
+                            summary = "PKCE failed: ${chosenConfig.providerId}",
+                            detail = outcome.reason,
+                        )
                         InboundChatHook.postInternalSystemNotice(
                             Component.literal("[Vibe] PKCE 授权未完成：${outcome.reason}（继续使用免登录瀑布流）")
                                 .withStyle(ChatFormatting.GRAY),
@@ -421,7 +972,7 @@ object OutboundChatCapsuleController {
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
         boundary.updateOutboundPolicy(chosen)
         ClientSessionRuntime.persistBoundaryStateAsync(boundary)
-        capsuleVisible = false
+        conflictCapsuleVisible = false
 
         val pending = interceptedDraftPendingSend
         interceptedDraftPendingSend = null
@@ -497,7 +1048,7 @@ object OutboundChatCapsuleController {
                 else -> {
                     mc.execute {
                         interceptedDraftPendingSend = draft
-                        capsuleVisible = true
+                        conflictCapsuleVisible = true
                         if (currentActiveScreen(mc) !== screen) {
                             sendPacketOnMainThread(draft, addToHistory = true)
                         }
@@ -540,6 +1091,14 @@ object OutboundChatCapsuleController {
                 sendPacketOnMainThread(finalMessage, addToHistory = true, rawHistoryEntry = draft)
             }
         }
+    }
+
+    private fun trimToWidth(font: Font, text: String, maxWidth: Int): String {
+        if (maxWidth <= 12) return ""
+        if (font.width(text) <= maxWidth) return text
+        val ellipsis = "..."
+        val targetW = (maxWidth - font.width(ellipsis)).coerceAtLeast(8)
+        return font.plainSubstrByWidth(text, targetW) + ellipsis
     }
 
     private fun dispatchDirectChat(screen: ChatScreen, text: String) {

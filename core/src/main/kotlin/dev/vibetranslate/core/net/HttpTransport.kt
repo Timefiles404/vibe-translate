@@ -79,6 +79,20 @@ class SmartProxySelector(
         delegate?.connectFailed(uri, sa, ioe)
     }
 
+    /**
+     * Human-readable summary of the active proxy route for external HTTPS requests (used in diagnostics).
+     */
+    fun describeActiveProxy(): String {
+        val sampleUri = URI.create("https://index-translate.bilibili.com/v1")
+        val selected = runCatching { select(sampleUri) }.getOrDefault(listOf(Proxy.NO_PROXY))
+        val first = selected.firstOrNull() ?: Proxy.NO_PROXY
+        return if (first.type() == Proxy.Type.DIRECT) {
+            "DIRECT"
+        } else {
+            "${first.type()} ${first.address()}"
+        }
+    }
+
     private fun detectLocalSystemProxy(): Proxy? {
         val now = System.currentTimeMillis()
         if (now - lastProbeMs < 30_000L) return cachedSystemProxy
@@ -133,10 +147,11 @@ class SmartProxySelector(
 }
 
 class JdkHttpClientTransport(
+    val proxySelector: SmartProxySelector = SmartProxySelector(),
     private val client: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(5))
         .followRedirects(HttpClient.Redirect.NORMAL)
-        .proxy(SmartProxySelector())
+        .proxy(proxySelector)
         .build(),
 ) : HttpTransport {
 

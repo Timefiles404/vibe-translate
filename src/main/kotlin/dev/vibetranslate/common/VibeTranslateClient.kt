@@ -15,11 +15,16 @@ object VibeTranslateClient {
     var initialized: Boolean = false
         private set
 
+    @Volatile
+    var activePlatformName: String = "Unknown"
+        private set
+
     fun init(platformName: String) {
         if (initialized) return
         initialized = true
+        activePlatformName = platformName
         logger.info(
-            "[{}] Initializing zero-GUI client runtime on {} (schema v{})",
+            "[{}] Initializing client runtime on {} (schema v{})",
             VibeTranslateCore.MOD_NAME,
             platformName,
             VibeTranslateCore.KernelMetadata().schemaVersion,
