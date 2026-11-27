@@ -874,6 +874,19 @@ object OutboundChatCapsuleController {
                     Component.literal("[Vibe] 已清空 L1 内存翻译缓存与资源包覆盖。").withStyle(ChatFormatting.GREEN),
                 )
             }
+            SplashCommandId.TOGGLE_P2P -> {
+                val nowEnabled = !ClientSessionRuntime.p2pMesh.isEnabled
+                ClientSessionRuntime.p2pMesh.setEnabled(nowEnabled)
+                val st = ClientSessionRuntime.p2pMesh.statusSnapshot()
+                val detail = if (nowEnabled) {
+                    "已开启同服 P2P 术语协作（节点=${st.connectedBroker ?: "后台连接中"}，同伴=${st.knownPeerCount}，UDP直连=${st.directUdpPeerCount}）"
+                } else {
+                    "已关闭 P2P 术语协作，当前仅使用本地词库与缓存。"
+                }
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] $detail").withStyle(if (nowEnabled) ChatFormatting.AQUA else ChatFormatting.GRAY),
+                )
+            }
         }
     }
 
@@ -937,9 +950,15 @@ object OutboundChatCapsuleController {
     private fun postStatusSummary() {
         val env = ClientSessionRuntime.buildEnvironmentSnapshot()
         val b = env.activeBoundary
+        val p2p = ClientSessionRuntime.p2pMesh.statusSnapshot()
+        val p2pText = if (p2p.enabled) {
+            "ON(${p2p.connectedBroker ?: "待连"}, 同伴=${p2p.knownPeerCount}, UDP=${p2p.directUdpPeerCount}, 收/发=${p2p.deltasReceived}/${p2p.deltasSent})"
+        } else {
+            "OFF"
+        }
         val msg = "[Vibe] 界限=${b.boundaryId} | 状态=${b.state} | 主导=${b.dominantLanguage} | " +
             "画像=${env.preferredLanguage} | 策略=${b.outboundPolicy} | L1=${env.l1Entries} | " +
-            "代理=${env.detectedProxy} | 词元跳动Jev=${env.tokenDanceConnected} | OpenRouter=${env.openRouterConnected}"
+            "代理=${env.detectedProxy} | P2P=$p2pText | 词元跳动Jev=${env.tokenDanceConnected}"
         InboundChatHook.postInternalSystemNotice(Component.literal(msg).withStyle(ChatFormatting.AQUA))
     }
 

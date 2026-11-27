@@ -19,6 +19,7 @@ enum class SplashCommandId {
     LOGIN_OPENROUTER,
     LOGOUT_AUTH,
     CLEAR_CACHE,
+    TOGGLE_P2P,
 }
 
 data class SplashCommandEntry(
@@ -388,6 +389,15 @@ class SplashCommandPaletteStateMachine(
                 glyph = "↺",
                 title = "清空 L1 内存翻译缓存",
                 subtitle = "清除当前内存翻译缓存，便于重新测试翻译效果",
+            ),
+            SplashCommandEntry(
+                id = SplashCommandId.TOGGLE_P2P,
+                keyword = "p2p",
+                aliases = listOf("p2p", "mesh", "sync", "共享", "同步", "协作"),
+                category = SplashCommandCategory.POLICY,
+                glyph = "⇄",
+                title = "开关同服 P2P 术语协作同步",
+                subtitle = "与同服安装本模组的玩家非必须直连共享术语标注与投票",
             ),
         )
     }

@@ -18,10 +18,11 @@ import dev.vibetranslate.core.diag.DiagnosticsRecorder
 import dev.vibetranslate.core.diag.EnvironmentDiagnosticSnapshot
 import dev.vibetranslate.core.diag.ProbeResult
 import dev.vibetranslate.core.glossary.BoundaryCrowdsourcedStore
-import dev.vibetranslate.core.glossary.LocalPeerIdentity
 import dev.vibetranslate.core.model.BoundaryArchetype
 import dev.vibetranslate.core.net.HttpRequestSpec
 import dev.vibetranslate.core.net.JdkHttpClientTransport
+import dev.vibetranslate.core.p2p.BoundaryP2pMeshService
+import dev.vibetranslate.core.p2p.P2pSigningIdentity
 import dev.vibetranslate.core.pipeline.DoNotTranslateGuard
 import dev.vibetranslate.core.pipeline.MicroBatchScheduler
 import dev.vibetranslate.core.pipeline.SessionEpochManager
@@ -94,7 +95,11 @@ object ClientSessionRuntime {
 
     lateinit var configRoot: Path
         private set
+    lateinit var p2pIdentity: P2pSigningIdentity
+        private set
     lateinit var localPeerId: String
+        private set
+    lateinit var p2pMesh: BoundaryP2pMeshService
         private set
     lateinit var credentialStore: CredentialStore
         private set
@@ -158,7 +163,23 @@ object ClientSessionRuntime {
         val mc = Minecraft.getInstance()
         val gameDir = mc?.gameDirectory?.toPath() ?: Path.of(".")
         configRoot = gameDir.resolve("config").resolve(VibeTranslateCore.MOD_ID)
-        localPeerId = LocalPeerIdentity.loadOrCreatePeerId(configRoot)
+        p2pIdentity = P2pSigningIdentity.loadOrCreate(configRoot)
+        localPeerId = p2pIdentity.peerId
+        p2pMesh = BoundaryP2pMeshService(
+            scope = scope,
+            identity = p2pIdentity,
+            diagnostics = diagnostics,
+            onRemoteTermMerged = { boundary, term ->
+                l1Cache.invalidateMatchingTerm(boundary.key, term)
+                val store = getOrCreateL2Store(boundary.key)
+                val crowdSnap = boundary.crowdsourced.snapshot()
+                scope.launchIo {
+                    store.saveCrowdsourcedGlossary(crowdSnap)
+                    store.invalidateMatchingTerm(term)
+                }
+                InboundChatHook.retranslateMatchingTerm(term)
+            },
+        )
 
         credentialStore = CredentialStore(configRoot)
         httpTransport = JdkHttpClientTransport()
@@ -355,6 +376,7 @@ object ClientSessionRuntime {
             currentWorldBoundary = loaded
             lastSyncedEnvToken = envToken
             lastPlayerSyncMs = 0L
+            p2pMesh.attachToBoundary(loaded)
             diagnostics.recordEvent(
                 category = DiagnosticsEventCategory.BOUNDARY,
                 level = "INFO",
@@ -404,6 +426,7 @@ object ClientSessionRuntime {
             store.saveCrowdsourcedGlossary(crowdSnap)
             store.invalidateMatchingTerm(term)
         }
+        p2pMesh.broadcastTermEntry(boundary, term)
         InboundChatHook.retranslateMatchingTerm(term)
         diagnostics.recordEvent(
             category = DiagnosticsEventCategory.UX,
@@ -689,6 +712,9 @@ object ClientSessionRuntime {
         lastSyncedEnvToken = ""
         epochManager.advanceEpoch()
         guard.updateOnlinePlayers(emptyList())
+        if (::p2pMesh.isInitialized) {
+            p2pMesh.attachToBoundary(null)
+        }
         if (prev != null) {
             persistBoundaryStateAsync(prev)
         }
@@ -699,7 +725,7 @@ object ClientSessionRuntime {
         val savedProfile = store.loadProfile()
         val savedGlossary = store.loadGlossary()
         val savedCrowdsourced = store.loadCrowdsourcedGlossary()
-        val peerId = if (::localPeerId.isInitialized) localPeerId else LocalPeerIdentity.generateEphemeralPeerId()
+        val peerId = if (::localPeerId.isInitialized) localPeerId else P2pSigningIdentity.generateEphemeral().peerId
         return TranslationBoundary(
             key = key,
             initialProfile = savedProfile,
