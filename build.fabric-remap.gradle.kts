@@ -34,6 +34,13 @@ repositories {
     maven("https://maven.fabricmc.net/") { name = "FabricMC" }
 }
 
+// Fabric Loom 1.18+ injects sponge-mixin 0.17.4+ whose @Redirect/@ModifyVariable `at` attribute
+// was broadened to At[] (ArrayList), which crashes MixinExtras 0.5.0 on Fabric Loader 0.16-0.18.x.
+// Compiling against 0.17.0 emits the single-AnnotationNode `at` ABI compatible with all loaders (0.16..0.20+).
+configurations.configureEach {
+    resolutionStrategy.force("net.fabricmc:sponge-mixin:0.17.0+mixin.0.8.7")
+}
+
 val coreEmbed = configurations.create("coreEmbed") {
     isCanBeConsumed = false
     isCanBeResolved = true

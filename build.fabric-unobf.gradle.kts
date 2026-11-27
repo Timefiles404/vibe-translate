@@ -61,6 +61,11 @@ repositories {
     maven("https://maven.fabricmc.net/") { name = "FabricMC" }
 }
 
+// Keep Mixin @Redirect/@ModifyVariable `at` annotation ABI compatible with Fabric Loader 0.16..0.20+ and MixinExtras 0.5.0.
+configurations.configureEach {
+    resolutionStrategy.force("net.fabricmc:sponge-mixin:0.17.0+mixin.0.8.7")
+}
+
 val coreEmbed = configurations.create("coreEmbed") {
     isCanBeConsumed = false
     isCanBeResolved = true
