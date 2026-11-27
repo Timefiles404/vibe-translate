@@ -1,6 +1,7 @@
 package dev.vibetranslate.mixin;
 
 import dev.vibetranslate.common.bridge.EditBoxImeAccess;
+import dev.vibetranslate.common.ux.InlineAnnotationOverlay;
 import dev.vibetranslate.common.ux.OutboundChatCapsuleController;
 import net.minecraft.client.gui.components.EditBox;
 //? if >=26.2 {
@@ -39,7 +40,8 @@ public abstract class EditBoxImeMixin implements EditBoxImeAccess {
         EditBox self = (EditBox) (Object) this;
         int cp = event.codepoint();
         if (cp >= 0 && cp <= Character.MAX_VALUE) {
-            if (OutboundChatCapsuleController.INSTANCE.onEditBoxCharTyped(self, (char) cp)) {
+            if (InlineAnnotationOverlay.INSTANCE.onCharTyped((char) cp) ||
+                    OutboundChatCapsuleController.INSTANCE.onEditBoxCharTyped(self, (char) cp)) {
                 cir.setReturnValue(true);
                 cir.cancel();
             }
@@ -51,7 +53,8 @@ public abstract class EditBoxImeMixin implements EditBoxImeAccess {
     /*@Inject(method = "charTyped", at = @At("HEAD"), cancellable = true)
     private void vibetranslate$onCharTypedLegacy(char codePoint, int modifiers, CallbackInfoReturnable<Boolean> cir) {
         EditBox self = (EditBox) (Object) this;
-        if (OutboundChatCapsuleController.INSTANCE.onEditBoxCharTyped(self, codePoint)) {
+        if (InlineAnnotationOverlay.INSTANCE.onCharTyped(codePoint) ||
+                OutboundChatCapsuleController.INSTANCE.onEditBoxCharTyped(self, codePoint)) {
             cir.setReturnValue(true);
             cir.cancel();
         }

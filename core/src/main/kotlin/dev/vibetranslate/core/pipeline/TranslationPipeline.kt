@@ -8,6 +8,7 @@ import dev.vibetranslate.core.cache.L2BoundaryStore
 import dev.vibetranslate.core.cache.TranslationCacheKey
 import dev.vibetranslate.core.diag.DiagnosticsEventCategory
 import dev.vibetranslate.core.diag.DiagnosticsRecorder
+import dev.vibetranslate.core.glossary.AnnotationKind
 import dev.vibetranslate.core.model.BoundaryArchetype
 import dev.vibetranslate.core.model.Languages
 import dev.vibetranslate.core.model.TextImportance
@@ -235,14 +236,38 @@ class TranslationCoordinator(
             return SyncResolution.Bypassed(rawText)
         }
 
-        // 4. Glossary immediate checks
-        if (boundary.glossary.shouldKeepOriginal(rawText)) {
+        // 4. Glossary immediate checks (per-boundary legacy glossary + personal/consensus crowdsourced annotations)
+        if (boundary.glossary.shouldKeepOriginal(rawText) ||
+            boundary.glossary.shouldKeepOriginal(guardDecision.maskedText)
+        ) {
             diagnostics?.recordBypassed()
             return SyncResolution.Bypassed(rawText)
         }
-        boundary.glossary.findLockedTranslation(rawText)?.let { locked ->
+        (boundary.glossary.findLockedTranslation(rawText)
+            ?: boundary.glossary.findLockedTranslation(guardDecision.maskedText))?.let { locked ->
             diagnostics?.recordL1Hit()
             return SyncResolution.Hit(locked)
+        }
+        val cleanForExactCrowd = guardDecision.maskedText.replace(Regex("""⟦\d+⟧"""), "").trim()
+        boundary.crowdsourced.findExactLockedTranslation(cleanForExactCrowd, targetLang)?.let { (kind, value) ->
+            return when (kind) {
+                AnnotationKind.KEEP_ORIGINAL -> {
+                    diagnostics?.recordBypassed()
+                    SyncResolution.Bypassed(rawText)
+                }
+                AnnotationKind.TERM_TRANSLATION -> {
+                    diagnostics?.recordL1Hit()
+                    // Preserve leading AST marker if present (e.g. "⟦0⟧Fixate" -> "⟦0⟧凝视")
+                    val prefixMarker = Regex("""^(⟦\d+⟧)""").find(guardDecision.maskedText)?.value.orEmpty()
+                    val markerCount = Regex("""⟦\d+⟧""").findAll(guardDecision.maskedText).count()
+                    if (markerCount <= 1) {
+                        SyncResolution.Hit(prefixMarker + value)
+                    } else {
+                        SyncResolution.Hit(value)
+                    }
+                }
+                AnnotationKind.SOURCE_EXPANSION -> SyncResolution.Bypassed(rawText)
+            }
         }
 
         // 5. Language check: skip if text is already in user's preferred language
@@ -386,10 +411,17 @@ class TranslationCoordinator(
             return
         }
 
-        // Layer 1: Expand unambiguous chat abbreviations (yk -> you know, ty -> thank you, tf -> what the heck)
-        // before hitting remote translators so ALL engines (Bilibili/Edge/Google) and ALL target languages benefit!
-        val expandedTemplate = GamerSlangGlossary.expandUnambiguousAbbreviations(normalizedTemplate, cacheKey.sourceLang)
-        val boundaryHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalizedTemplate, expandedTemplate))
+        // Layer 1: Expand unambiguous chat abbreviations + boundary crowdsourced source expansions
+        val expandedBuiltin = GamerSlangGlossary.expandUnambiguousAbbreviations(normalizedTemplate, cacheKey.sourceLang)
+        val expandedTemplate = boundary.crowdsourced.applySourceExpansions(expandedBuiltin, cacheKey.targetLang)
+        val crowdHints = boundary.crowdsourced.matchingPromptHints(
+            texts = listOf(normalizedTemplate, expandedTemplate),
+            targetLang = cacheKey.targetLang,
+        )
+        val legacyHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalizedTemplate, expandedTemplate))
+        val boundaryHints = LinkedHashMap<String, String>(crowdHints).apply {
+            for ((k, v) in legacyHints) putIfAbsent(k, v)
+        }
         val glossaryHints = GamerSlangGlossary.matchHints(
             texts = listOf(normalizedTemplate, expandedTemplate),
             sourceLang = cacheKey.sourceLang,

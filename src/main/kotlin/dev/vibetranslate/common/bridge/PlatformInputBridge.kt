@@ -36,6 +36,17 @@ object PlatformInputBridge {
         *///?}
     }
 
+    fun isControlDown(): Boolean {
+        val mc = Minecraft.getInstance() ?: return false
+        if (mc.window == null) return false
+        //? if >=1.21.11 {
+        return mc.hasControlDown()
+        //?}
+        //? if <=1.21.4 {
+        /*return Screen.hasControlDown()
+        *///?}
+    }
+
     fun isEnterKey(keyCode: Int): Boolean {
         return keyCode == KEY_RETURN || keyCode == KEY_NUMPAD_ENTER
     }

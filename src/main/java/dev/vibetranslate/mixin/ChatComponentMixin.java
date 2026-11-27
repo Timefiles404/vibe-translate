@@ -30,12 +30,58 @@ public abstract class ChatComponentMixin implements ChatComponentBridgeAccess {
     private List<GuiMessage> allMessages;
 
     @Shadow
+    @Final
+    private List<GuiMessage.Line> trimmedMessages;
+
+    @Shadow
+    private int chatScrollbarPos;
+
+    @Shadow
+    private double getScale() {
+        return 1.0;
+    }
+
+    @Shadow
+    private int getLineHeight() {
+        return 9;
+    }
+
+    @Shadow
+    public abstract int getLinesPerPage();
+
+    @Shadow
     public abstract void rescaleChat();
 
     @Override
     @NotNull
     public List<GuiMessage> vibetranslate$getAllMessages() {
         return this.allMessages;
+    }
+
+    @Override
+    @NotNull
+    public List<GuiMessage.Line> vibetranslate$getTrimmedMessages() {
+        return this.trimmedMessages;
+    }
+
+    @Override
+    public int vibetranslate$getChatScrollbarPos() {
+        return this.chatScrollbarPos;
+    }
+
+    @Override
+    public double vibetranslate$getChatScale() {
+        return this.getScale();
+    }
+
+    @Override
+    public int vibetranslate$getChatLineHeight() {
+        return this.getLineHeight();
+    }
+
+    @Override
+    public int vibetranslate$getChatLinesPerPage() {
+        return this.getLinesPerPage();
     }
 
     @Override

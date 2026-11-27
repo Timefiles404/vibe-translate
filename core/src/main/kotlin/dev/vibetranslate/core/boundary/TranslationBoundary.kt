@@ -1,5 +1,6 @@
 package dev.vibetranslate.core.boundary
 
+import dev.vibetranslate.core.glossary.BoundaryCrowdsourcedStore
 import dev.vibetranslate.core.model.BoundaryArchetype
 import dev.vibetranslate.core.model.Languages
 import dev.vibetranslate.core.model.OutboundPolicy
@@ -14,6 +15,7 @@ class TranslationBoundary(
     val key: BoundaryKey,
     initialProfile: BoundaryProfile? = null,
     val glossary: BoundaryGlossary = BoundaryGlossary(),
+    val crowdsourced: BoundaryCrowdsourcedStore = BoundaryCrowdsourcedStore(),
     private val guard: DoNotTranslateGuard = DoNotTranslateGuard(),
     private val minSamplesToSettle: Int = 15,
     private val standardSamplesToSettle: Int = 20,

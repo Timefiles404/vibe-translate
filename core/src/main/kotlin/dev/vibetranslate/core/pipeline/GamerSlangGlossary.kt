@@ -216,6 +216,71 @@ object GamerSlangGlossary {
         GlossaryRule(src, Regex(Regex.escape(src)), tgt)
     }
 
+    data class BuiltinLineMatch(
+        val startIndex: Int,
+        val endIndexExclusive: Int,
+        val term: String,
+        val value: String,
+        val isExpansion: Boolean,
+    )
+
+    /**
+     * Scans a plain display line for any built-in Layer 1 expansions (`yk`, `ty`, `tf`, `brb`...)
+     * or Layer 2 disambiguation/MC terminology entries so the Alt-Inspect highlight overlay can
+     * outline and explain them interactively.
+     */
+    fun findBuiltinMatchesInLine(line: String, targetLang: String): List<BuiltinLineMatch> {
+        if (line.isBlank()) return emptyList()
+        val out = ArrayList<BuiltinLineMatch>()
+        val normTgt = Languages.normalize(targetLang)
+
+        for (m in expansionWordRegex.findAll(line)) {
+            val raw = m.value
+            val expanded = UNAMBIGUOUS_EN_EXPANSIONS[raw.lowercase()] ?: continue
+            out.add(
+                BuiltinLineMatch(
+                    startIndex = m.range.first,
+                    endIndexExclusive = m.range.last + 1,
+                    term = raw,
+                    value = expanded,
+                    isExpansion = true,
+                ),
+            )
+        }
+
+        for (rule in ambiguousEnRules) {
+            for (m in rule.regex.findAll(line)) {
+                out.add(
+                    BuiltinLineMatch(
+                        startIndex = m.range.first,
+                        endIndexExclusive = m.range.last + 1,
+                        term = rule.key,
+                        value = rule.target,
+                        isExpansion = false,
+                    ),
+                )
+            }
+        }
+
+        if (normTgt.startsWith("zh")) {
+            for (rule in enToZhMcRules) {
+                for (m in rule.regex.findAll(line)) {
+                    out.add(
+                        BuiltinLineMatch(
+                            startIndex = m.range.first,
+                            endIndexExclusive = m.range.last + 1,
+                            term = rule.key,
+                            value = rule.target,
+                            isExpansion = false,
+                        ),
+                    )
+                }
+            }
+        }
+
+        return out
+    }
+
     /**
      * Layer 1: Safely expands unambiguous English chat abbreviations inside [text] while keeping
      * all protected AST/placeholder/formatting tokens (`⟦i⟧`, `§Pi§`, `§Ci§`, `§Mi§`, `{i}`, `§x`) intact.

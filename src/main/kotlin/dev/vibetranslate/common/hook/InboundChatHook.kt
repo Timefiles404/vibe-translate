@@ -4,6 +4,7 @@ import dev.vibetranslate.common.VibeTranslateClient
 import dev.vibetranslate.common.bridge.McComponentAstBridge
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
+import dev.vibetranslate.common.ux.InlineAnnotationOverlay
 import dev.vibetranslate.core.model.TextImportance
 import dev.vibetranslate.core.pipeline.TranslationCoordinator
 import net.minecraft.client.Minecraft
@@ -17,10 +18,16 @@ import net.minecraft.client.multiplayer.chat.GuiMessage
 *///?}
 
 /**
- * Duck-typed accessor implemented by `ChatComponentMixin` for in-place lossless message refresh.
+ * Duck-typed accessor implemented by `ChatComponentMixin` for in-place lossless message refresh
+ * and pixel-accurate Alt-Inspect highlight / drag-selection geometry.
  */
 interface ChatComponentBridgeAccess {
     fun `vibetranslate$getAllMessages`(): MutableList<GuiMessage>
+    fun `vibetranslate$getTrimmedMessages`(): List<GuiMessage.Line>
+    fun `vibetranslate$getChatScrollbarPos`(): Int
+    fun `vibetranslate$getChatScale`(): Double
+    fun `vibetranslate$getChatLineHeight`(): Int
+    fun `vibetranslate$getChatLinesPerPage`(): Int
     fun `vibetranslate$rescaleChat`()
 }
 
@@ -64,7 +71,7 @@ object InboundChatHook {
      * Costs a single volatile boolean comparison when `Alt` state has not changed.
      */
     fun syncChatAltPeek() {
-        val altNow = PlatformInputBridge.isAltDown()
+        val altNow = PlatformInputBridge.isAltDown() || InlineAnnotationOverlay.isKeepOriginalPeekActive()
         if (altNow == lastAltPeekState) return
         val mc = Minecraft.getInstance() ?: return
         if (!mc.isSameThread) return
@@ -179,12 +186,78 @@ object InboundChatHook {
         }
         trackedPairs.addLast(ChatTranslationPair(original = targetOriginal, translated = translatedComponent))
 
-        // If the user is currently holding Alt to peek originals, keep original displayed until Alt is released.
-        if (PlatformInputBridge.isAltDown()) {
+        // If the user is currently holding Alt (or annotating inline) to peek originals, keep original displayed until done.
+        if (PlatformInputBridge.isAltDown() || InlineAnnotationOverlay.isKeepOriginalPeekActive()) {
             lastAltPeekState = true
             return
         }
         replaceGuiMessageInPlace(chatBridge, targetOriginal, translatedComponent)
+    }
+
+    /**
+     * Re-translates any tracked chat messages whose original text mentions [term] so updated
+     * user/community glossary annotations take effect immediately in visible chat history.
+     */
+    fun retranslateMatchingTerm(term: String) {
+        val needle = term.trim()
+        if (needle.isEmpty()) return
+        val mc = Minecraft.getInstance() ?: return
+        mc.execute {
+            val chatBridge = resolveChatBridge(mc) ?: return@execute
+            val boundary = ClientSessionRuntime.activeDynamicBoundary()
+            val matchingOriginals = trackedPairs
+                .map { it.original }
+                .filter { it.string.contains(needle, ignoreCase = true) }
+                .distinct()
+
+            for (orig in matchingOriginals) {
+                val astRoot = McComponentAstBridge.toAstNode(orig)
+                val res = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
+                    boundary = boundary,
+                    rootNode = astRoot,
+                    emptyStyle = Style.EMPTY,
+                    mergeStyle = McComponentAstBridge::mergeStyles,
+                    gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
+                    importance = TextImportance.CHAT,
+                    allowBoundaryProbing = false,
+                    onAstReady = { translatedAst ->
+                        mc.execute {
+                            updateTrackedPairAndSwap(chatBridge, orig, McComponentAstBridge.fromAstNode(translatedAst))
+                        }
+                    },
+                )
+                if (res is TranslationCoordinator.SyncResolution.Hit) {
+                    updateTrackedPairAndSwap(chatBridge, orig, McComponentAstBridge.fromAstNode(res.translated))
+                }
+            }
+        }
+    }
+
+    private fun updateTrackedPairAndSwap(
+        chatBridge: ChatComponentBridgeAccess,
+        original: Component,
+        newTranslated: Component,
+    ) {
+        val oldPair = trackedPairs.firstOrNull { it.original === original || it.original == original }
+        if (oldPair != null) {
+            trackedPairs.remove(oldPair)
+        }
+        trackedPairs.addLast(ChatTranslationPair(original = original, translated = newTranslated))
+
+        if (PlatformInputBridge.isAltDown() || InlineAnnotationOverlay.isKeepOriginalPeekActive()) {
+            lastAltPeekState = true
+            return
+        }
+        val allMessages = chatBridge.`vibetranslate$getAllMessages`()
+        val oldTrans = oldPair?.translated
+        val idx = allMessages.indexOfFirst { msg ->
+            val c = msg.content()
+            c === original || c == original || (oldTrans != null && (c === oldTrans || c == oldTrans))
+        }
+        if (idx >= 0) {
+            allMessages[idx] = rebuildGuiMessage(allMessages[idx], newTranslated)
+            chatBridge.`vibetranslate$rescaleChat`()
+        }
     }
 
     private fun replaceGuiMessageInPlace(
@@ -228,7 +301,7 @@ object InboundChatHook {
         *///?}
     }
 
-    private fun resolveChatBridge(mc: Minecraft): ChatComponentBridgeAccess? {
+    internal fun resolveChatBridge(mc: Minecraft): ChatComponentBridgeAccess? {
         //? if >=26.2 {
         return mc.gui?.hud?.chat as? ChatComponentBridgeAccess
         //?}

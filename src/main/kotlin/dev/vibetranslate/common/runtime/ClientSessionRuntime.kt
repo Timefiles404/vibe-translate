@@ -17,6 +17,8 @@ import dev.vibetranslate.core.diag.DiagnosticsEventCategory
 import dev.vibetranslate.core.diag.DiagnosticsRecorder
 import dev.vibetranslate.core.diag.EnvironmentDiagnosticSnapshot
 import dev.vibetranslate.core.diag.ProbeResult
+import dev.vibetranslate.core.glossary.BoundaryCrowdsourcedStore
+import dev.vibetranslate.core.glossary.LocalPeerIdentity
 import dev.vibetranslate.core.model.BoundaryArchetype
 import dev.vibetranslate.core.net.HttpRequestSpec
 import dev.vibetranslate.core.net.JdkHttpClientTransport
@@ -92,6 +94,8 @@ object ClientSessionRuntime {
 
     lateinit var configRoot: Path
         private set
+    lateinit var localPeerId: String
+        private set
     lateinit var credentialStore: CredentialStore
         private set
     lateinit var httpTransport: JdkHttpClientTransport
@@ -154,6 +158,7 @@ object ClientSessionRuntime {
         val mc = Minecraft.getInstance()
         val gameDir = mc?.gameDirectory?.toPath() ?: Path.of(".")
         configRoot = gameDir.resolve("config").resolve(VibeTranslateCore.MOD_ID)
+        localPeerId = LocalPeerIdentity.loadOrCreatePeerId(configRoot)
 
         credentialStore = CredentialStore(configRoot)
         httpTransport = JdkHttpClientTransport()
@@ -378,10 +383,33 @@ object ClientSessionRuntime {
     fun persistBoundaryStateAsync(boundary: TranslationBoundary) {
         val store = getOrCreateL2Store(boundary.key)
         val profileSnap = boundary.toProfile()
+        val crowdSnap = boundary.crowdsourced.snapshot()
         scope.launchIo {
             store.saveProfile(profileSnap)
             store.saveGlossary(boundary.glossary)
+            store.saveCrowdsourcedGlossary(crowdSnap)
         }
+    }
+
+    /**
+     * Called immediately after a user submits, votes on, or hides an inline annotation:
+     * invalidates matching L1/L2 cache entries, persists crowdsourced glossary asynchronously,
+     * and refreshes matching visible chat lines on the spot!
+     */
+    fun onAnnotationMutated(boundary: TranslationBoundary, term: String) {
+        val l1Evicted = l1Cache.invalidateMatchingTerm(boundary.key, term)
+        val store = getOrCreateL2Store(boundary.key)
+        val crowdSnap = boundary.crowdsourced.snapshot()
+        scope.launchIo {
+            store.saveCrowdsourcedGlossary(crowdSnap)
+            store.invalidateMatchingTerm(term)
+        }
+        InboundChatHook.retranslateMatchingTerm(term)
+        diagnostics.recordEvent(
+            category = DiagnosticsEventCategory.UX,
+            level = "INFO",
+            summary = "Annotation updated for '$term' (evicted $l1Evicted L1 entries)",
+        )
     }
 
     fun clearAllVolatileCaches() {
@@ -402,6 +430,7 @@ object ClientSessionRuntime {
             key = current.key,
             initialProfile = null,
             glossary = current.glossary,
+            crowdsourced = current.crowdsourced,
             guard = guard,
         )
         if (currentWorldBoundary != null) {
@@ -669,10 +698,13 @@ object ClientSessionRuntime {
         val store = getOrCreateL2Store(key)
         val savedProfile = store.loadProfile()
         val savedGlossary = store.loadGlossary()
+        val savedCrowdsourced = store.loadCrowdsourcedGlossary()
+        val peerId = if (::localPeerId.isInitialized) localPeerId else LocalPeerIdentity.generateEphemeralPeerId()
         return TranslationBoundary(
             key = key,
             initialProfile = savedProfile,
             glossary = savedGlossary,
+            crowdsourced = BoundaryCrowdsourcedStore(localPeerId = peerId, initialSnapshot = savedCrowdsourced),
             guard = guard,
         )
     }

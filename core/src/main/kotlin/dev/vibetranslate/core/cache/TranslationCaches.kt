@@ -4,6 +4,7 @@ import dev.vibetranslate.core.boundary.BoundaryGlossary
 import dev.vibetranslate.core.boundary.BoundaryKey
 import dev.vibetranslate.core.boundary.BoundaryProfile
 import dev.vibetranslate.core.boundary.GlossarySnapshot
+import dev.vibetranslate.core.glossary.CrowdsourcedGlossarySnapshot
 import dev.vibetranslate.core.model.Languages
 import java.nio.file.Files
 import java.nio.file.Path
@@ -59,6 +60,25 @@ class L1TranslationCache(
         }
     }
 
+    fun invalidateMatchingTerm(boundaryKey: BoundaryKey, term: String): Int {
+        val needle = term.trim()
+        if (needle.isEmpty()) return 0
+        var removed = 0
+        synchronized(lock) {
+            val iterator = map.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.key.boundaryKey == boundaryKey &&
+                    entry.key.normalizedTemplate.contains(needle, ignoreCase = true)
+                ) {
+                    iterator.remove()
+                    removed++
+                }
+            }
+        }
+        return removed
+    }
+
     fun size(): Int = synchronized(lock) { map.size }
 
     fun clear() = synchronized(lock) { map.clear() }
@@ -90,6 +110,7 @@ class L2BoundaryStore(
     private val walFile: Path = directory.resolve("wal.ndjson")
     private val profileFile: Path = directory.resolve("profile.json")
     private val glossaryFile: Path = directory.resolve("glossary.json")
+    private val crowdsourcedFile: Path = directory.resolve("crowdsourced_glossary.json")
 
     private val lineJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val prettyJson = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
@@ -192,6 +213,49 @@ class L2BoundaryStore(
             }.getOrDefault(GlossarySnapshot())
             return BoundaryGlossary(snap)
         }
+    }
+
+    fun saveCrowdsourcedGlossary(snapshot: CrowdsourcedGlossarySnapshot) {
+        synchronized(ioLock) {
+            Files.createDirectories(directory)
+            atomicWriteText(crowdsourcedFile, prettyJson.encodeToString(snapshot))
+        }
+    }
+
+    fun loadCrowdsourcedGlossary(): CrowdsourcedGlossarySnapshot? {
+        synchronized(ioLock) {
+            if (!Files.exists(crowdsourcedFile)) return null
+            return runCatching {
+                prettyJson.decodeFromString<CrowdsourcedGlossarySnapshot>(
+                    Files.readString(crowdsourcedFile, Charsets.UTF_8),
+                )
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * Removes any cached L2 translations whose template mentions [term] so updated user/community
+     * annotations immediately trigger fresh re-translation on next view.
+     */
+    fun invalidateMatchingTerm(term: String): Int {
+        ensureLoaded()
+        val needle = term.trim()
+        if (needle.isEmpty()) return 0
+        var removed = 0
+        val it = entries.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (e.key.tpl.contains(needle, ignoreCase = true)) {
+                it.remove()
+                removed++
+            }
+        }
+        if (removed > 0) {
+            synchronized(ioLock) {
+                compactLocked()
+            }
+        }
+        return removed
     }
 
     fun entryCount(): Int {

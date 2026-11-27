@@ -18,10 +18,21 @@ import net.minecraft.network.chat.Style
 object TooltipTranslationHook {
 
     private val reentrancyGuard = ThreadLocal.withInitial { false }
+    private val forceRawPeek = ThreadLocal.withInitial { false }
+
+    fun <T> withForcedRawPeek(block: () -> T): T {
+        val prev = forceRawPeek.get()
+        forceRawPeek.set(true)
+        return try {
+            block()
+        } finally {
+            forceRawPeek.set(prev)
+        }
+    }
 
     fun transformTooltipLines(lines: List<Component>?): List<Component>? {
         if (lines.isNullOrEmpty()) return lines
-        if (reentrancyGuard.get()) return lines
+        if (reentrancyGuard.get() || forceRawPeek.get()) return lines
 
         // Invisible Escape Hatch: Hold Alt -> 0ms untouched original text peek!
         if (PlatformInputBridge.isAltDown()) {
