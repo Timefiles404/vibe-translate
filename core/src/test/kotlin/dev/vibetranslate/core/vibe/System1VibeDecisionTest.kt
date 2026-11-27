@@ -253,4 +253,45 @@ class System1VibeDecisionTest {
         assertFalse(qc.evaluatedByJev)
         assertTrue(qc.isCleanAndFaithful)
     }
+
+    @Test
+    fun `jev command intent router returns multiple high-confidence settings sorted by probability`() = runTest {
+        val mockTransport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequestSpec): HttpResponseData {
+                return HttpResponseData(
+                    statusCode = 200,
+                    body = """
+                        {
+                          "model": "ateve-jev-v1",
+                          "answers": {
+                            "command_intent": {
+                              "type": "choice",
+                              "choice": "policy_never",
+                              "confidence": 0.78,
+                              "probabilities": {
+                                "policy_never": 0.78,
+                                "toggle_p2p": 0.16,
+                                "clear_cache": 0.04,
+                                "none": 0.02
+                              }
+                            }
+                          }
+                        }
+                    """.trimIndent(),
+                )
+            }
+        }
+        val engine = JevDecisionEngine(httpTransport = mockTransport, bearerTokenProvider = { "td-key" })
+        val decision = engine.routeCommandIntent(CommandIntentContext(userQuery = "我想要关闭翻译"))
+        assertTrue(decision.evaluatedByJev)
+        assertEquals(2, decision.candidates.size)
+        assertEquals("policy_never", decision.candidates[0].actionKey)
+        assertEquals("toggle_p2p", decision.candidates[1].actionKey)
+
+        // Local heuristic fallback also recognizes natural-language Chinese intent cleanly
+        val local = LocalHeuristicDecisionEngine().routeCommandIntent(CommandIntentContext(userQuery = "帮我关闭翻译顺便清缓存"))
+        assertFalse(local.evaluatedByJev)
+        assertTrue(local.candidates.any { it.actionKey == "policy_never" })
+        assertTrue(local.candidates.any { it.actionKey == "clear_cache" })
+    }
 }

@@ -20,6 +20,7 @@ import dev.vibetranslate.core.ux.SplashCommandEntry
 import dev.vibetranslate.core.ux.SplashCommandId
 import dev.vibetranslate.core.ux.SplashCommandPaletteStateMachine
 import dev.vibetranslate.core.ux.TripleSpaceDetector
+import dev.vibetranslate.core.vibe.CommandIntentContext
 import dev.vibetranslate.core.vibe.FastLanguageDetector
 import dev.vibetranslate.core.vibe.OutboundAction
 import dev.vibetranslate.core.vibe.OutboundContext
@@ -47,6 +48,7 @@ object OutboundChatCapsuleController {
     private sealed interface ClickAction {
         data class SelectPolicy(val policy: OutboundPolicy) : ClickAction
         data class ExecuteSplashCommand(val entry: SplashCommandEntry) : ClickAction
+        data object TriggerJevIntentRouting : ClickAction
         data object ToggleSplashFromBadge : ClickAction
         data object OpenDevPanel : ClickAction
         data object QuickExportDiag : ClickAction
@@ -70,10 +72,19 @@ object OutboundChatCapsuleController {
         fun drawText(font: Font, text: Component, x: Int, y: Int, argb: Int)
     }
 
-    private const val MAX_VISIBLE_COMMANDS = 7
+    private const val MAX_VISIBLE_COMMANDS = 9
 
     private val tripleSpaceDetector = TripleSpaceDetector(windowMillis = 450L)
     private val palette = SplashCommandPaletteStateMachine(idlePromoteMillis = 380L)
+
+    @Volatile
+    private var jevIntentRoutingInProgress: Boolean = false
+
+    @Volatile
+    private var jevIntentStatusHint: String? = null
+
+    @Volatile
+    private var jevIntentRequestSeq: Long = 0L
 
     @Volatile
     private var activeChatInput: EditBox? = null
@@ -118,6 +129,9 @@ object OutboundChatCapsuleController {
         currentHitBoxes = emptyList()
         panelBounds = null
         palette.close()
+        jevIntentRoutingInProgress = false
+        jevIntentStatusHint = null
+        jevIntentRequestSeq++
         tripleSpaceDetector.reset()
     }
 
@@ -148,6 +162,8 @@ object OutboundChatCapsuleController {
             }
             SplashCommandPaletteStateMachine.CharResult.CONSUMED_BY_FILTER -> {
                 capturedTokenForEscRestore = null
+                jevIntentStatusHint = null
+                jevIntentRoutingInProgress = false
                 syncScrollToSelection()
                 true
             }
@@ -192,13 +208,24 @@ object OutboundChatCapsuleController {
                     val consumed = palette.onBackspacePressed()
                     if (consumed) {
                         capturedTokenForEscRestore = null
+                        jevIntentStatusHint = null
+                        jevIntentRoutingInProgress = false
                         syncScrollToSelection()
                     }
                     return consumed
                 }
                 PlatformInputBridge.isEnterKey(keyCode) -> {
+                    if (palette.filteredCommands.isEmpty()) {
+                        val q = palette.filterQuery.trim()
+                        if (q.isNotEmpty() && !jevIntentRoutingInProgress) {
+                            triggerJevIntentRouting(q)
+                        }
+                        return true
+                    }
                     val chosen = palette.confirmSelection()
                     capturedTokenForEscRestore = null
+                    jevIntentStatusHint = null
+                    jevIntentRoutingInProgress = false
                     if (chosen != null) {
                         executeSplashCommand(screen, inputBox, chosen)
                         return true
@@ -313,7 +340,15 @@ object OutboundChatCapsuleController {
             is ClickAction.ExecuteSplashCommand -> {
                 palette.close()
                 capturedTokenForEscRestore = null
+                jevIntentStatusHint = null
+                jevIntentRoutingInProgress = false
                 executeSplashCommand(screen, inputBox, act.entry)
+            }
+            ClickAction.TriggerJevIntentRouting -> {
+                val q = palette.filterQuery.trim()
+                if (q.isNotEmpty() && !jevIntentRoutingInProgress) {
+                    triggerJevIntentRouting(q)
+                }
             }
             ClickAction.ToggleSplashFromBadge -> {
                 if (palette.isOpen) {
@@ -588,10 +623,10 @@ object OutboundChatCapsuleController {
 
         val items = palette.filteredCommands
         val visibleCount = items.size.coerceIn(1, MAX_VISIBLE_COMMANDS)
-        val headerH = 22
-        val rowH = 20
-        val footerH = 15
-        val panelW = 336.coerceAtMost(screenWidth - 12).coerceAtLeast(220)
+        val headerH = 20
+        val rowH = 16
+        val footerH = 14
+        val panelW = 308.coerceAtMost(screenWidth - 12).coerceAtLeast(220)
         val panelH = headerH + visibleCount * rowH + footerH + 4
 
         val x1 = 6
@@ -603,7 +638,7 @@ object OutboundChatCapsuleController {
         // Drop shadow + outer subtle frame + deep glass slate body
         painter.fillRect(x1 - 2, y1 + 2, x2 + 3, y2 + 3, 0x55000000)
         painter.fillRect(x1 - 1, y1 - 1, x2 + 1, y2 + 1, 0xCC293B54.toInt())
-        painter.fillRect(x1, y1, x2, y2, 0xEE0B111E.toInt())
+        painter.fillRect(x1, y1, x2, y2, 0xF00B111E.toInt())
 
         // Dual-tone top accent stripe (Sky -> Indigo)
         val midX = x1 + panelW / 2
@@ -614,51 +649,78 @@ object OutboundChatCapsuleController {
         painter.fillRect(x1, y1 + 2, x2, y1 + headerH, 0xDD111A2B.toInt())
         painter.fillRect(x1, y1 + headerH, x2, y1 + headerH + 1, 0x881E293B.toInt())
 
-        val titleText = if (palette.filterQuery.isNotEmpty()) {
-            "✦ Vibe  > ${palette.filterQuery}_"
-        } else if (palette.mode == SplashCommandPaletteStateMachine.Mode.PEEKING) {
-            "✦ Vibe Command"
-        } else {
-            "✦ Vibe  > 输入筛选..."
+        val titleText = when {
+            palette.isShowingJevRecommendations -> "⚡ Jev 推荐 · 「${palette.filterQuery}」"
+            palette.filterQuery.isNotEmpty() -> "✦ > ${palette.filterQuery}_"
+            palette.mode == SplashCommandPaletteStateMachine.Mode.PEEKING -> "✦ Vibe"
+            else -> "✦ > 键入指令或自然语言..."
         }
-        val titleColor = if (palette.filterQuery.isNotEmpty()) 0xFF7DD3FC.toInt() else 0xFFF1F5F9.toInt()
-        painter.drawText(font, Component.literal(trimToWidth(font, titleText, panelW - 115)), x1 + 8, y1 + 8, titleColor)
+        val titleColor = if (palette.isShowingJevRecommendations) 0xFFC084FC.toInt()
+        else if (palette.filterQuery.isNotEmpty()) 0xFF7DD3FC.toInt() else 0xFFF1F5F9.toInt()
+        painter.drawText(font, Component.literal(trimToWidth(font, titleText, panelW - 108)), x1 + 7, y1 + 7, titleColor)
 
         // Live boundary & Jev status pills on the right of the header
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
         val hasJev = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null
         val boundaryBadge = when (boundary.state) {
-            BoundaryState.ACTIVE -> "ACTIVE·${boundary.dominantLanguage}"
-            BoundaryState.DORMANT -> "DORMANT"
-            BoundaryState.PROBING -> "PROBING"
+            BoundaryState.ACTIVE -> boundary.dominantLanguage
+            BoundaryState.DORMANT -> "休眠"
+            BoundaryState.PROBING -> "探测"
         }
         val boundaryColor = when (boundary.state) {
             BoundaryState.ACTIVE -> 0xFF4ADE80.toInt()
             BoundaryState.DORMANT -> 0xFF94A3B8.toInt()
             BoundaryState.PROBING -> 0xFFFBBF24.toInt()
         }
-        val statusPill = if (hasJev) "⚡Jev · $boundaryBadge" else boundaryBadge
+        val statusPill = if (hasJev) "⚡Jev·$boundaryBadge" else boundaryBadge
         val statusW = font.width(statusPill)
-        val pillX1 = x2 - statusW - 12
-        painter.fillRect(pillX1, y1 + 5, x2 - 6, y1 + headerH - 4, 0x88162338.toInt())
-        painter.drawText(font, Component.literal(statusPill), pillX1 + 3, y1 + 8, boundaryColor)
+        val pillX1 = x2 - statusW - 10
+        painter.fillRect(pillX1, y1 + 4, x2 - 5, y1 + headerH - 3, 0x88162338.toInt())
+        painter.drawText(font, Component.literal(statusPill), pillX1 + 3, y1 + 7, boundaryColor)
 
-        // Command list body
+        // Command list body (compact single-line rows with category pill + glyph + concise title + status + shortcut)
         val listTop = y1 + headerH + 2
         if (items.isEmpty()) {
+            val ry1 = listTop
+            val ry2 = ry1 + rowH - 1
+            val hovered = mouseX in (x1 + 3)..(x2 - 3) && mouseY in ry1..ry2
+            painter.fillRect(x1 + 3, ry1, x2 - 3, ry2, if (hovered) 0xDD271C44.toInt() else 0xCC1B1633.toInt())
+            painter.fillRect(x1 + 3, ry1, x1 + 5, ry2, 0xFFC084FC.toInt())
+
+            val fallbackBadge = if (hasJev) "Jev" else "智能"
+            val badgeW = font.width(fallbackBadge) + 6
+            painter.fillRect(x1 + 8, ry1 + 2, x1 + 8 + badgeW, ry1 + 13, 0x66A855F7)
+            painter.drawText(font, Component.literal(fallbackBadge), x1 + 11, ry1 + 4, 0xFFE9D5FF.toInt())
+
+            val msgText = when {
+                jevIntentRoutingInProgress -> "正在理解「${palette.filterQuery}」..."
+                jevIntentStatusHint != null -> jevIntentStatusHint!!
+                hasJev -> "让 Jev 识别「${palette.filterQuery}」对应设置"
+                else -> "意图匹配「${palette.filterQuery}」（连词元跳动可启用 Jev）"
+            }
+            val enterChip = "Enter"
+            val enterW = font.width(enterChip) + 6
+            val enterX1 = x2 - 7 - enterW
+            if (!jevIntentRoutingInProgress) {
+                painter.fillRect(enterX1, ry1 + 2, x2 - 7, ry1 + 13, 0x88581C87.toInt())
+                painter.drawText(font, Component.literal(enterChip), enterX1 + 3, ry1 + 4, 0xFFF3E8FF.toInt())
+            }
+            val msgMaxW = (enterX1 - (x1 + 12 + badgeW) - 4).coerceAtLeast(60)
             painter.drawText(
                 font,
-                Component.literal("没有匹配「${palette.filterQuery}」的指令 — 按 Backspace 修改或 Esc 关闭"),
-                x1 + 10,
-                listTop + 6,
-                0xFF94A3B8.toInt(),
+                Component.literal(trimToWidth(font, msgText, msgMaxW)),
+                x1 + 12 + badgeW,
+                ry1 + 4,
+                0xFFF5F3FF.toInt(),
             )
+            boxes.add(HitBox(ClickAction.TriggerJevIntentRouting, x1 + 3, ry1, x2 - 3, ry2))
         } else {
             syncScrollToSelection()
             val endIdx = (paletteScrollTop + MAX_VISIBLE_COMMANDS).coerceAtMost(items.size)
             val currentPolicy = boundary.outboundPolicy
             val hasOr = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.OPENROUTER) != null
             val traceOn = ClientSessionRuntime.diagnostics.liveTraceEnabled
+            val p2pOn = ClientSessionRuntime.p2pMesh.isEnabled
 
             for (i in paletteScrollTop until endIdx) {
                 val entry = items[i]
@@ -678,61 +740,65 @@ object OutboundChatCapsuleController {
                     painter.fillRect(x1 + 3, ry1, x2 - 3, ry2, 0x661E293B)
                 }
 
-                // Category-colored glyph
-                val glyphColor = when (entry.category) {
-                    SplashCommandCategory.DEV -> 0xFF38BDF8.toInt()
-                    SplashCommandCategory.POLICY -> 0xFF4ADE80.toInt()
-                    SplashCommandCategory.AUTH -> 0xFFC084FC.toInt()
+                // Compact color-coded Category Tag Badge + Icon
+                val (catBg, catFg) = when (entry.category) {
+                    SplashCommandCategory.POLICY -> 0x440EA5E9 to 0xFF7DD3FC.toInt()
+                    SplashCommandCategory.MESH -> 0x4410B981 to 0xFF6EE7B7.toInt()
+                    SplashCommandCategory.AUTH -> 0x44A855F7 to 0xFFD8B4FE.toInt()
+                    SplashCommandCategory.DEV -> 0x4464748B to 0xFFCBD5E1.toInt()
                 }
-                painter.drawText(font, Component.literal(entry.glyph), x1 + 9, ry1 + 3, glyphColor)
+                val catLabel = entry.category.label
+                val catW = font.width(catLabel) + 6
+                val catX1 = x1 + 8
+                painter.fillRect(catX1, ry1 + 2, catX1 + catW, ry1 + 13, catBg)
+                painter.drawText(font, Component.literal(catLabel), catX1 + 3, ry1 + 4, catFg)
 
-                // Right-side dynamic status chip (e.g. ● 当前 / ON / 已连接) + keyword tag
-                val stateTag: Pair<String, Int>? = when (entry.id) {
-                    SplashCommandId.POLICY_ALWAYS -> if (currentPolicy == OutboundPolicy.ALWAYS) "● 当前" to 0xFF4ADE80.toInt() else null
-                    SplashCommandId.POLICY_CONTEXTUAL -> if (currentPolicy == OutboundPolicy.CONTEXTUAL) "● 当前" to 0xFF4ADE80.toInt() else null
-                    SplashCommandId.POLICY_NEVER -> if (currentPolicy == OutboundPolicy.NEVER) "● 当前" to 0xFF4ADE80.toInt() else null
-                    SplashCommandId.TOGGLE_TRACE -> if (traceOn) "ON" to 0xFF4ADE80.toInt() else "OFF" to 0xFF64748B.toInt()
-                    SplashCommandId.DEV_PANEL -> if (ClientSessionRuntime.developerModeEnabled) "DEV" to 0xFFFBBF24.toInt() else null
-                    SplashCommandId.LOGIN_TOKENDANCE -> if (hasJev) "已连接" to 0xFF4ADE80.toInt() else "免费" to 0xFFC084FC.toInt()
-                    SplashCommandId.LOGIN_OPENROUTER -> if (hasOr) "已连接" to 0xFF4ADE80.toInt() else ":free" to 0xFF94A3B8.toInt()
+                val glyphX = catX1 + catW + 4
+                painter.drawText(font, Component.literal(entry.glyph), glyphX, ry1 + 4, catFg)
+
+                // Right-side confidence/state pill + shortcut chip
+                val jevProb = palette.jevScoreFor(entry.id)
+                val stateTag: Pair<String, Int>? = when {
+                    jevProb != null -> "${(jevProb * 100).toInt()}%" to 0xFFD8B4FE.toInt()
+                    entry.id == SplashCommandId.POLICY_ALWAYS && currentPolicy == OutboundPolicy.ALWAYS -> "●" to 0xFF4ADE80.toInt()
+                    entry.id == SplashCommandId.POLICY_CONTEXTUAL && currentPolicy == OutboundPolicy.CONTEXTUAL -> "●" to 0xFF4ADE80.toInt()
+                    entry.id == SplashCommandId.POLICY_NEVER && currentPolicy == OutboundPolicy.NEVER -> "●" to 0xFF4ADE80.toInt()
+                    entry.id == SplashCommandId.TOGGLE_P2P -> if (p2pOn) "ON" to 0xFF4ADE80.toInt() else "OFF" to 0xFF64748B.toInt()
+                    entry.id == SplashCommandId.TOGGLE_TRACE -> if (traceOn) "ON" to 0xFF4ADE80.toInt() else "OFF" to 0xFF64748B.toInt()
+                    entry.id == SplashCommandId.DEV_PANEL && ClientSessionRuntime.developerModeEnabled -> "DEV" to 0xFFFBBF24.toInt()
+                    entry.id == SplashCommandId.LOGIN_TOKENDANCE -> if (hasJev) "已连" to 0xFF4ADE80.toInt() else "免费" to 0xFFC084FC.toInt()
+                    entry.id == SplashCommandId.LOGIN_OPENROUTER -> if (hasOr) "已连" to 0xFF4ADE80.toInt() else ":free" to 0xFF94A3B8.toInt()
                     else -> null
                 }
 
                 var rightCursor = x2 - 7
                 val kwChip = entry.keyword
                 val kwW = font.width(kwChip) + 6
-                painter.fillRect(rightCursor - kwW, ry1 + 2, rightCursor, ry1 + 11, 0x881E293B.toInt())
+                painter.fillRect(rightCursor - kwW, ry1 + 2, rightCursor, ry1 + 13, 0x881E293B.toInt())
                 painter.drawText(
                     font,
                     Component.literal(kwChip),
                     rightCursor - kwW + 3,
-                    ry1 + 3,
+                    ry1 + 4,
                     if (selected) 0xFFBAE6FD.toInt() else 0xFF94A3B8.toInt(),
                 )
                 rightCursor -= kwW + 4
 
                 if (stateTag != null) {
                     val tagW = font.width(stateTag.first) + 6
-                    painter.fillRect(rightCursor - tagW, ry1 + 2, rightCursor, ry1 + 11, 0x660F172A)
-                    painter.drawText(font, Component.literal(stateTag.first), rightCursor - tagW + 3, ry1 + 3, stateTag.second)
+                    painter.fillRect(rightCursor - tagW, ry1 + 2, rightCursor, ry1 + 13, if (jevProb != null) 0x66581C87 else 0x660F172A)
+                    painter.drawText(font, Component.literal(stateTag.first), rightCursor - tagW + 3, ry1 + 4, stateTag.second)
                     rightCursor -= tagW + 4
                 }
 
-                // Command Title (line 1) & Muted Subtitle (line 2)
-                val titleMaxW = (rightCursor - (x1 + 22)).coerceAtLeast(60)
+                val titleX = glyphX + 12
+                val titleMaxW = (rightCursor - titleX - 2).coerceAtLeast(50)
                 painter.drawText(
                     font,
                     Component.literal(trimToWidth(font, entry.title, titleMaxW)),
-                    x1 + 22,
-                    ry1 + 2,
+                    titleX,
+                    ry1 + 4,
                     if (selected) 0xFFFFFFFF.toInt() else 0xFFE2E8F0.toInt(),
-                )
-                painter.drawText(
-                    font,
-                    Component.literal(trimToWidth(font, entry.subtitle, panelW - 30)),
-                    x1 + 22,
-                    ry1 + 11,
-                    if (selected) 0xFF93C5FD.toInt() else 0xFF64748B.toInt(),
                 )
 
                 boxes.add(HitBox(ClickAction.ExecuteSplashCommand(entry), x1 + 3, ry1, x2 - 3, ry2, hoverIndex = i))
@@ -743,22 +809,64 @@ object OutboundChatCapsuleController {
         val footerTop = y2 - footerH
         painter.fillRect(x1, footerTop, x2, footerTop + 1, 0x881E293B.toInt())
         painter.fillRect(x1, footerTop + 1, x2, y2, 0xDD090E19.toInt())
-        val footerHint = if (palette.mode == SplashCommandPaletteStateMachine.Mode.PEEKING) {
-            "继续打字自动隐藏 · 停顿/空格锁定 · ↑↓选择 · Esc取消"
-        } else {
-            "↑↓ 选择  Enter 执行  键入筛选  Esc 取消"
+        val footerHint = when {
+            palette.isShowingJevRecommendations -> "↑↓ 挑选推荐设置  Enter 执行  Esc 取消"
+            items.isEmpty() -> "Enter 由 Jev 识别自然语言意图  Esc 取消"
+            palette.mode == SplashCommandPaletteStateMachine.Mode.PEEKING -> "继续打字隐藏 · 空格锁定 · ↑↓选择 · 支持自然语言"
+            else -> "↑↓ 选择  Enter 执行  直接打字可自然语言搜索"
         }
         painter.drawText(
             font,
-            Component.literal(trimToWidth(font, footerHint, panelW - 44)),
-            x1 + 8,
-            footerTop + 4,
+            Component.literal(trimToWidth(font, footerHint, panelW - 40)),
+            x1 + 7,
+            footerTop + 3,
             0xFF64748B.toInt(),
         )
         if (items.isNotEmpty()) {
             val counter = "${palette.selectedIndex + 1}/${items.size}"
             val cw = font.width(counter)
-            painter.drawText(font, Component.literal(counter), x2 - cw - 8, footerTop + 4, 0xFF94A3B8.toInt())
+            painter.drawText(font, Component.literal(counter), x2 - cw - 7, footerTop + 3, 0xFF94A3B8.toInt())
+        }
+    }
+
+    private fun triggerJevIntentRouting(query: String) {
+        val boundary = ClientSessionRuntime.activeDynamicBoundary()
+        val hasJev = ClientSessionRuntime.credentialStore.getValidToken(AuthProviderId.TOKENDANCE) != null
+        val reqSeq = ++jevIntentRequestSeq
+        jevIntentRoutingInProgress = true
+        jevIntentStatusHint = null
+
+        val ctx = CommandIntentContext(
+            userQuery = query,
+            currentPolicy = boundary.outboundPolicy.name.lowercase(),
+            p2pEnabled = ClientSessionRuntime.p2pMesh.isEnabled,
+            traceEnabled = ClientSessionRuntime.diagnostics.liveTraceEnabled,
+            jevConnected = hasJev,
+        )
+
+        ClientSessionRuntime.scope.launch {
+            val decision = runCatching {
+                withTimeout(2_500L) {
+                    ClientSessionRuntime.decisionEngine.routeCommandIntent(ctx)
+                }
+            }.getOrNull()
+
+            Minecraft.getInstance().execute {
+                if (reqSeq != jevIntentRequestSeq || !palette.isOpen) return@execute
+                jevIntentRoutingInProgress = false
+                val recs = decision?.candidates
+                    .orEmpty()
+                    .mapNotNull { cand ->
+                        palette.findByActionKey(cand.actionKey)?.let { entry -> entry to cand.probability }
+                    }
+                if (recs.isNotEmpty()) {
+                    palette.applyJevRecommendations(recs)
+                    paletteScrollTop = 0
+                    jevIntentStatusHint = null
+                } else {
+                    jevIntentStatusHint = "未识别到匹配设置，可换个说法再按 Enter"
+                }
+            }
         }
     }
 

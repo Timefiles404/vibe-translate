@@ -286,7 +286,8 @@ object GamerSlangGlossary {
      * all protected AST/placeholder/formatting tokens (`⟦i⟧`, `§Pi§`, `§Ci§`, `§Mi§`, `{i}`, `§x`) intact.
      */
     fun expandUnambiguousAbbreviations(text: String, sourceLang: String): String {
-        if (text.isEmpty() || !Languages.normalize(sourceLang).startsWith("en")) return text
+        val norm = Languages.normalize(sourceLang)
+        if (text.isEmpty() || (norm != Languages.UNKNOWN && !norm.startsWith("en"))) return text
 
         // Split around protected tokens so we NEVER alter tokens like `§P0§`, `§C0§`, `⟦0⟧`, `§a`
         val out = StringBuilder(text.length + 16)

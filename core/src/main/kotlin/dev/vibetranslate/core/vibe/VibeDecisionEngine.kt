@@ -76,13 +76,33 @@ data class QualityDecision(
     val evaluatedByJev: Boolean,
 )
 
+data class CommandIntentContext(
+    val userQuery: String,
+    val currentPolicy: String = "unset",
+    val p2pEnabled: Boolean = true,
+    val traceEnabled: Boolean = false,
+    val jevConnected: Boolean = false,
+)
+
+data class CommandIntentCandidate(
+    val actionKey: String,
+    val probability: Double,
+)
+
+data class CommandIntentDecision(
+    val candidates: List<CommandIntentCandidate>,
+    val evaluatedByJev: Boolean,
+)
+
 /**
  * System 1 unified decision engine contract supporting seamless fallback between
- * Jev (`bocha-jev-v1`) and offline heuristics.
+ * Jev (`ateve-jev-v1` / `bocha-jev-v1`) and offline heuristics.
  */
 interface VibeDecisionEngine {
     suspend fun evaluateOutbound(ctx: OutboundContext): OutboundDecision
     suspend fun classifyTerm(ctx: TermContext): TermDecision
     suspend fun profileBoundary(ctx: BoundarySampleContext): BoundaryVibeDecision
     suspend fun inspectQuality(ctx: QualityCheckContext): QualityDecision
+    suspend fun routeCommandIntent(ctx: CommandIntentContext): CommandIntentDecision =
+        CommandIntentDecision(emptyList(), evaluatedByJev = false)
 }

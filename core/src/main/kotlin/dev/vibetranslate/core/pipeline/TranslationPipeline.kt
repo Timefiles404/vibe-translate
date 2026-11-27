@@ -316,8 +316,14 @@ class TranslationCoordinator(
             ?: boundary.dominantLanguage.takeIf { it != Languages.UNKNOWN }
             ?: Languages.EN
 
-        // 6. System 0 Dynamic Template Normalization + L1 LRU lookup
-        val normalized = TemplateNormalizer.normalize(glossaryMaskedText)
+        // 6. Layer 1 Unambiguous Abbreviation Expansion (e.g. `ty` -> `thank you`, `yk` -> `you know`)
+        //    + Boundary Source Expansions BEFORE cache lookup so stale mistranslated entries (e.g. `ty -> 型`)
+        //    are automatically bypassed and clean expanded templates are shared in L1/L2!
+        val expandedBuiltin = GamerSlangGlossary.expandUnambiguousAbbreviations(glossaryMaskedText, sourceLang)
+        val expandedText = boundary.crowdsourced.applySourceExpansions(expandedBuiltin, targetLang)
+
+        // System 0 Dynamic Template Normalization + L1 LRU lookup
+        val normalized = TemplateNormalizer.normalize(expandedText)
         val cacheKey = TranslationCacheKey(
             boundaryKey = boundary.key,
             sourceLang = Languages.normalize(sourceLang),
@@ -445,19 +451,17 @@ class TranslationCoordinator(
             return
         }
 
-        // Layer 1: Expand unambiguous chat abbreviations + boundary crowdsourced source expansions
-        val expandedBuiltin = GamerSlangGlossary.expandUnambiguousAbbreviations(normalizedTemplate, cacheKey.sourceLang)
-        val expandedTemplate = boundary.crowdsourced.applySourceExpansions(expandedBuiltin, cacheKey.targetLang)
+        // Layer 1 expansions already applied prior to cache lookup; collect Layer 2 contextual & glossary hints
         val crowdHints = boundary.crowdsourced.matchingPromptHints(
-            texts = listOf(normalizedTemplate, expandedTemplate),
+            texts = listOf(normalizedTemplate),
             targetLang = cacheKey.targetLang,
         )
-        val legacyHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalizedTemplate, expandedTemplate))
+        val legacyHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalizedTemplate))
         val boundaryHints = LinkedHashMap<String, String>(crowdHints).apply {
             for ((k, v) in legacyHints) putIfAbsent(k, v)
         }
         val glossaryHints = GamerSlangGlossary.matchHints(
-            texts = listOf(normalizedTemplate, expandedTemplate),
+            texts = listOf(normalizedTemplate),
             sourceLang = cacheKey.sourceLang,
             targetLang = cacheKey.targetLang,
             boundaryHints = boundaryHints,
@@ -467,7 +471,7 @@ class TranslationCoordinator(
                 boundaryKey = boundary.key,
                 sourceLang = cacheKey.sourceLang,
                 targetLang = cacheKey.targetLang,
-                normalizedTemplate = expandedTemplate,
+                normalizedTemplate = normalizedTemplate,
                 archetype = boundary.archetype,
                 vibeTone = VibeTone.CASUAL_GAMER,
                 glossaryHints = glossaryHints,

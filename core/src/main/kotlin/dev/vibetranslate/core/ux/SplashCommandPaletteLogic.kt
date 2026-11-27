@@ -1,25 +1,26 @@
 package dev.vibetranslate.core.ux
 
 enum class SplashCommandCategory(val label: String) {
-    DEV("排障"),
     POLICY("策略"),
+    MESH("协作"),
     AUTH("升舱"),
+    DEV("排障"),
 }
 
-enum class SplashCommandId {
-    DEV_PANEL,
-    EXPORT_DIAG,
-    PROBE_NET,
-    TOGGLE_TRACE,
-    SHOW_STATUS,
-    POLICY_ALWAYS,
-    POLICY_CONTEXTUAL,
-    POLICY_NEVER,
-    LOGIN_TOKENDANCE,
-    LOGIN_OPENROUTER,
-    LOGOUT_AUTH,
-    CLEAR_CACHE,
-    TOGGLE_P2P,
+enum class SplashCommandId(val actionKey: String) {
+    POLICY_ALWAYS("policy_always"),
+    POLICY_CONTEXTUAL("policy_contextual"),
+    POLICY_NEVER("policy_never"),
+    TOGGLE_P2P("toggle_p2p"),
+    LOGIN_TOKENDANCE("login_tokendance"),
+    LOGIN_OPENROUTER("login_openrouter"),
+    LOGOUT_AUTH("logout_auth"),
+    EXPORT_DIAG("export_diag"),
+    PROBE_NET("probe_net"),
+    DEV_PANEL("dev_panel"),
+    TOGGLE_TRACE("toggle_trace"),
+    SHOW_STATUS("show_status"),
+    CLEAR_CACHE("clear_cache"),
 }
 
 data class SplashCommandEntry(
@@ -87,12 +88,40 @@ class SplashCommandPaletteStateMachine(
         private set
 
     private var cachedFiltered: List<SplashCommandEntry> = catalog
+    private var jevRecommendationScores: Map<SplashCommandId, Double> = emptyMap()
 
     val isOpen: Boolean
         get() = mode != Mode.CLOSED
 
     val filteredCommands: List<SplashCommandEntry>
         get() = cachedFiltered
+
+    val isShowingJevRecommendations: Boolean
+        get() = jevRecommendationScores.isNotEmpty()
+
+    fun jevScoreFor(id: SplashCommandId): Double? = jevRecommendationScores[id]
+
+    /**
+     * Replaces the current filtered list with Jev / natural-language recommended settings
+     * (sorted by confidence descending) so the player can immediately pick and execute.
+     */
+    fun applyJevRecommendations(recommendations: List<Pair<SplashCommandEntry, Double>>) {
+        if (!isOpen) return
+        mode = Mode.FOCUSED
+        val map = LinkedHashMap<SplashCommandId, Double>()
+        val entries = ArrayList<SplashCommandEntry>(recommendations.size)
+        for ((entry, score) in recommendations) {
+            map[entry.id] = score
+            entries.add(entry)
+        }
+        jevRecommendationScores = map
+        cachedFiltered = entries
+        selectedIndex = 0
+    }
+
+    fun findByActionKey(actionKey: String): SplashCommandEntry? {
+        return catalog.firstOrNull { it.id.actionKey == actionKey }
+    }
 
     fun currentSelection(): SplashCommandEntry? {
         if (!isOpen || cachedFiltered.isEmpty()) return null
@@ -241,10 +270,12 @@ class SplashCommandPaletteStateMachine(
         mode = Mode.CLOSED
         filterQuery = ""
         selectedIndex = 0
+        jevRecommendationScores = emptyMap()
         cachedFiltered = catalog
     }
 
     private fun refreshFilter() {
+        jevRecommendationScores = emptyMap()
         val q = filterQuery.trim()
         cachedFiltered = if (q.isEmpty()) catalog else rankMatches(q)
         selectedIndex = 0
@@ -283,94 +314,58 @@ class SplashCommandPaletteStateMachine(
     companion object {
         fun defaultCatalog(): List<SplashCommandEntry> = listOf(
             SplashCommandEntry(
-                id = SplashCommandId.EXPORT_DIAG,
-                keyword = "diag",
-                aliases = listOf("diag", "report", "诊断", "报告", "log"),
-                category = SplashCommandCategory.DEV,
-                glyph = "📄",
-                title = "导出诊断报告并定位文件",
-                subtitle = "生成脱敏 Markdown 报告并在资源管理器中高亮",
-            ),
-            SplashCommandEntry(
-                id = SplashCommandId.DEV_PANEL,
-                keyword = "dev",
-                aliases = listOf("dev", "debug", "panel", "console", "开发者", "排障"),
-                category = SplashCommandCategory.DEV,
-                glyph = "⌘",
-                title = "打开开发者诊断面板",
-                subtitle = "进入开发者 GUI 控制台并开启聊天栏快捷按钮",
-            ),
-            SplashCommandEntry(
-                id = SplashCommandId.PROBE_NET,
-                keyword = "probe",
-                aliases = listOf("probe", "ping", "net", "test", "探测"),
-                category = SplashCommandCategory.DEV,
-                glyph = "⚡",
-                title = "网络与翻译源连通探测",
-                subtitle = "实测系统代理 / Bilibili / Edge / 词元跳动延迟",
-            ),
-            SplashCommandEntry(
-                id = SplashCommandId.TOGGLE_TRACE,
-                keyword = "trace",
-                aliases = listOf("trace", "verbose", "追踪"),
-                category = SplashCommandCategory.DEV,
-                glyph = "◉",
-                title = "开关实时链路 Trace 日志",
-                subtitle = "在 latest.log 实时输出翻译源/缓存/Jev 事件",
-            ),
-            SplashCommandEntry(
-                id = SplashCommandId.SHOW_STATUS,
-                keyword = "status",
-                aliases = listOf("status", "stat", "info", "状态"),
-                category = SplashCommandCategory.DEV,
-                glyph = "◈",
-                title = "查看当前界限与引擎状态",
-                subtitle = "在聊天栏显示当前服务器界限、缓存与授权状态",
-            ),
-            SplashCommandEntry(
                 id = SplashCommandId.POLICY_ALWAYS,
                 keyword = "always",
-                aliases = listOf("always", "all", "都翻译"),
+                aliases = listOf("always", "all", "都翻译", "全翻译"),
                 category = SplashCommandCategory.POLICY,
                 glyph = "▸",
-                title = "发言策略：这个服都翻译",
-                subtitle = "在当前界限发送外语自动翻译后再发出 (ALWAYS)",
+                title = "全部翻译发言",
+                subtitle = "",
             ),
             SplashCommandEntry(
                 id = SplashCommandId.POLICY_CONTEXTUAL,
-                keyword = "contextual",
-                aliases = listOf("contextual", "ctx", "auto", "看情况"),
+                keyword = "ctx",
+                aliases = listOf("contextual", "ctx", "auto", "看情况", "语境"),
                 category = SplashCommandCategory.POLICY,
                 glyph = "✦",
-                title = "发言策略：看情况翻译",
-                subtitle = "由 System 1 自动感知语境判断 (CONTEXTUAL)",
+                title = "语境智能翻译",
+                subtitle = "",
             ),
             SplashCommandEntry(
                 id = SplashCommandId.POLICY_NEVER,
                 keyword = "never",
-                aliases = listOf("never", "off", "不翻译"),
+                aliases = listOf("never", "off", "不翻译", "关闭翻译"),
                 category = SplashCommandCategory.POLICY,
                 glyph = "✕",
-                title = "发言策略：都不翻译",
-                subtitle = "在当前界限发言始终保持原文直发 (NEVER)",
+                title = "关闭发言翻译",
+                subtitle = "",
+            ),
+            SplashCommandEntry(
+                id = SplashCommandId.TOGGLE_P2P,
+                keyword = "p2p",
+                aliases = listOf("p2p", "mesh", "sync", "共享", "同步", "协作"),
+                category = SplashCommandCategory.MESH,
+                glyph = "⇄",
+                title = "P2P 术语协作",
+                subtitle = "",
             ),
             SplashCommandEntry(
                 id = SplashCommandId.LOGIN_TOKENDANCE,
-                keyword = "login td",
-                aliases = listOf("login", "td", "tokendance", "jev", "词元跳动", "升舱"),
+                keyword = "td",
+                aliases = listOf("login", "login td", "td", "tokendance", "jev", "词元跳动", "升舱"),
                 category = SplashCommandCategory.AUTH,
                 glyph = "★",
-                title = "连接 词元跳动 (免费 Jev 决策)",
-                subtitle = "PKCE 授权激活 ateve-jev-v1（仅决策，绝不扣费）",
+                title = "连接 词元跳动",
+                subtitle = "",
             ),
             SplashCommandEntry(
                 id = SplashCommandId.LOGIN_OPENROUTER,
-                keyword = "login or",
-                aliases = listOf("openrouter", "or", "free"),
+                keyword = "or",
+                aliases = listOf("login or", "openrouter", "or", "free"),
                 category = SplashCommandCategory.AUTH,
                 glyph = "☆",
-                title = "连接 OpenRouter (:free 免费润色)",
-                subtitle = "通过 PKCE 接入 OpenRouter 免费模型池",
+                title = "连接 OpenRouter",
+                subtitle = "",
             ),
             SplashCommandEntry(
                 id = SplashCommandId.LOGOUT_AUTH,
@@ -378,8 +373,53 @@ class SplashCommandPaletteStateMachine(
                 aliases = listOf("logout", "signout", "退出登录"),
                 category = SplashCommandCategory.AUTH,
                 glyph = "⏻",
-                title = "清除本地 PKCE 登录凭证",
-                subtitle = "注销词元跳动与 OpenRouter Token 并回退默认源",
+                title = "注销本地授权",
+                subtitle = "",
+            ),
+            SplashCommandEntry(
+                id = SplashCommandId.EXPORT_DIAG,
+                keyword = "diag",
+                aliases = listOf("diag", "report", "诊断", "报告", "log"),
+                category = SplashCommandCategory.DEV,
+                glyph = "📄",
+                title = "导出诊断报告",
+                subtitle = "",
+            ),
+            SplashCommandEntry(
+                id = SplashCommandId.PROBE_NET,
+                keyword = "probe",
+                aliases = listOf("probe", "ping", "net", "test", "探测"),
+                category = SplashCommandCategory.DEV,
+                glyph = "⚡",
+                title = "网络连通探测",
+                subtitle = "",
+            ),
+            SplashCommandEntry(
+                id = SplashCommandId.DEV_PANEL,
+                keyword = "dev",
+                aliases = listOf("dev", "debug", "panel", "console", "开发者", "排障"),
+                category = SplashCommandCategory.DEV,
+                glyph = "⌘",
+                title = "开发者控制台",
+                subtitle = "",
+            ),
+            SplashCommandEntry(
+                id = SplashCommandId.TOGGLE_TRACE,
+                keyword = "trace",
+                aliases = listOf("trace", "verbose", "追踪"),
+                category = SplashCommandCategory.DEV,
+                glyph = "◉",
+                title = "链路 Trace 日志",
+                subtitle = "",
+            ),
+            SplashCommandEntry(
+                id = SplashCommandId.SHOW_STATUS,
+                keyword = "status",
+                aliases = listOf("status", "stat", "info", "状态"),
+                category = SplashCommandCategory.DEV,
+                glyph = "◈",
+                title = "查看运行状态",
+                subtitle = "",
             ),
             SplashCommandEntry(
                 id = SplashCommandId.CLEAR_CACHE,
@@ -387,17 +427,8 @@ class SplashCommandPaletteStateMachine(
                 aliases = listOf("clear", "clearcache", "flush", "清缓存"),
                 category = SplashCommandCategory.DEV,
                 glyph = "↺",
-                title = "清空 L1 内存翻译缓存",
-                subtitle = "清除当前内存翻译缓存，便于重新测试翻译效果",
-            ),
-            SplashCommandEntry(
-                id = SplashCommandId.TOGGLE_P2P,
-                keyword = "p2p",
-                aliases = listOf("p2p", "mesh", "sync", "共享", "同步", "协作"),
-                category = SplashCommandCategory.POLICY,
-                glyph = "⇄",
-                title = "开关同服 P2P 术语协作同步",
-                subtitle = "与同服安装本模组的玩家非必须直连共享术语标注与投票",
+                title = "清空内存缓存",
+                subtitle = "",
             ),
         )
     }

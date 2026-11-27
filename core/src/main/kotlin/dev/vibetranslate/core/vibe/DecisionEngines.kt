@@ -176,6 +176,40 @@ class LocalHeuristicDecisionEngine(
 
         return QualityDecision(isCleanAndFaithful = true, probability = 0.90, evaluatedByJev = false)
     }
+
+    override suspend fun routeCommandIntent(ctx: CommandIntentContext): CommandIntentDecision {
+        val q = ctx.userQuery.trim().lowercase()
+        if (q.isEmpty()) return CommandIntentDecision(emptyList(), evaluatedByJev = false)
+
+        val rules: List<Pair<String, List<String>>> = listOf(
+            "policy_never" to listOf("关闭翻译", "关翻译", "不要翻译", "不翻译", "停止翻译", "禁用翻译", "关掉翻译", "原文发", "disable", "turn off", "stop translat", "never"),
+            "policy_always" to listOf("全部翻译", "总是翻译", "都翻译", "开启翻译", "打开翻译", "自动翻译", "always", "translate all"),
+            "policy_contextual" to listOf("看情况", "自动判断", "智能翻译", "语境", "context", "smart", "auto"),
+            "toggle_p2p" to listOf("p2p", "共享", "同步", "协作", "联机", "同伴", "share", "sync", "mesh"),
+            "export_diag" to listOf("导出", "诊断", "日志", "报告", "报错", "bug", "export", "report", "log"),
+            "probe_net" to listOf("探测", "测速", "延迟", "网络", "代理", "连通", "ping", "probe", "proxy", "network"),
+            "dev_panel" to listOf("开发者", "控制台", "调试", "面板", "debug", "console", "panel", "dev"),
+            "toggle_trace" to listOf("追踪", "详细日志", "trace", "verbose"),
+            "show_status" to listOf("状态", "信息", "当前", "查看", "status", "info"),
+            "login_tokendance" to listOf("词元", "jev", "登录", "连接", "授权", "tokendance", "login"),
+            "login_openrouter" to listOf("openrouter", "润色", "模型"),
+            "logout_auth" to listOf("退出", "注销", "解绑", "清除凭证", "logout", "signout"),
+            "clear_cache" to listOf("清缓存", "清除缓存", "清空缓存", "重翻", "刷新缓存", "clear", "flush", "cache"),
+        )
+
+        val scored = ArrayList<CommandIntentCandidate>()
+        for ((actionKey, keywords) in rules) {
+            val hits = keywords.count { q.contains(it) }
+            if (hits > 0) {
+                val prob = (0.48 + hits * 0.18).coerceAtMost(0.92)
+                scored.add(CommandIntentCandidate(actionKey, prob))
+            }
+        }
+        return CommandIntentDecision(
+            candidates = scored.sortedByDescending { it.probability }.take(3),
+            evaluatedByJev = false,
+        )
+    }
 }
 
 /**
@@ -258,6 +292,29 @@ class JevDecisionEngine(
             probability = prob,
             evaluatedByJev = true,
         )
+    }
+
+    override suspend fun routeCommandIntent(ctx: CommandIntentContext): CommandIntentDecision {
+        val answers = postSystemOne(
+            operation = "routeCommandIntent",
+            payload = JevQuestionBank.buildCommandIntentRequest(ctx),
+            bestEffortOnly = false,
+        )
+        val choice = JevResponseParser.readChoice(answers, "command_intent")
+        val ranked = if (choice.probabilities.isNotEmpty()) {
+            choice.probabilities.entries
+                .asSequence()
+                .filter { (k, p) -> k != "none" && p >= 0.14 }
+                .sortedByDescending { it.value }
+                .take(3)
+                .map { (k, p) -> CommandIntentCandidate(actionKey = k, probability = p.coerceIn(0.0, 1.0)) }
+                .toList()
+        } else if (choice.selected != "none" && choice.confidence >= 0.25) {
+            listOf(CommandIntentCandidate(choice.selected, choice.confidence))
+        } else {
+            emptyList()
+        }
+        return CommandIntentDecision(candidates = ranked, evaluatedByJev = true)
     }
 
     private suspend fun postSystemOne(
@@ -412,5 +469,12 @@ class AdaptiveVibeDecisionEngine(
             runCatching { return jevEngine.inspectQuality(ctx) }
         }
         return localCheck
+    }
+
+    override suspend fun routeCommandIntent(ctx: CommandIntentContext): CommandIntentDecision {
+        if (hasActiveToken()) {
+            runCatching { return jevEngine.routeCommandIntent(ctx) }
+        }
+        return fallbackEngine.routeCommandIntent(ctx)
     }
 }

@@ -133,6 +133,39 @@ object JevQuestionBank {
         ),
     )
 
+    val COMMAND_INTENT_QUESTIONS: Map<String, JevQuestion> = linkedMapOf(
+        "command_intent" to JevQuestion.choice(
+            instructions = "Which single Vibe Translate setting or command best matches the player's natural-language request in user_query?",
+            criteria = linkedMapOf(
+                "policy_always" to "The player wants all outgoing chat messages in this server to be automatically translated.",
+                "policy_contextual" to "The player wants smart or contextual automatic outgoing chat translation depending on conversation.",
+                "policy_never" to "The player wants to disable, turn off, or stop outgoing chat translation and send original text.",
+                "toggle_p2p" to "The player wants to enable or disable P2P shared glossary sync with other players on the server.",
+                "export_diag" to "The player wants to export diagnostics logs or a troubleshooting report file.",
+                "probe_net" to "The player wants to test network connectivity, proxy routing, or translation provider latency.",
+                "dev_panel" to "The player wants to open the developer console, debug panel, or advanced diagnostics screen.",
+                "toggle_trace" to "The player wants to turn on or off live verbose trace logging in latest.log.",
+                "show_status" to "The player wants to check current translation boundary status, language, cache, or P2P info.",
+                "login_tokendance" to "The player wants to connect or sign in to TokenDance for free Jev AI decision features.",
+                "login_openrouter" to "The player wants to connect or sign in to OpenRouter free models.",
+                "logout_auth" to "The player wants to log out or clear saved TokenDance or OpenRouter login credentials.",
+                "clear_cache" to "The player wants to clear or reset the in-memory translation cache to retranslate texts.",
+                "none" to "The query is unrelated to any available Vibe Translate setting or command.",
+            ),
+        ),
+    )
+
+    fun buildCommandIntentRequest(ctx: CommandIntentContext): JevSystemOneRequest = JevSystemOneRequest(
+        state = buildJsonObject {
+            put("user_query", ctx.userQuery)
+            put("current_outbound_policy", ctx.currentPolicy)
+            put("p2p_sync_enabled", ctx.p2pEnabled)
+            put("live_trace_enabled", ctx.traceEnabled)
+            put("jev_connected", ctx.jevConnected)
+        },
+        questions = COMMAND_INTENT_QUESTIONS,
+    )
+
     fun buildOutboundRequest(ctx: OutboundContext): JevSystemOneRequest = JevSystemOneRequest(
         state = buildJsonObject {
             put("draft", ctx.draft)
