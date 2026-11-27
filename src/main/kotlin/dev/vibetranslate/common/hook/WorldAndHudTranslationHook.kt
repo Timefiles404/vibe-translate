@@ -5,13 +5,19 @@ import dev.vibetranslate.common.bridge.McComponentAstBridge
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
 import dev.vibetranslate.core.model.TextImportance
+import dev.vibetranslate.core.pipeline.MultiLineCohesionPlanner
 import dev.vibetranslate.core.pipeline.TranslationCoordinator
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import net.minecraft.client.Minecraft
 import net.minecraft.network.chat.Component
 import net.minecraft.network.chat.FormattedText
 import net.minecraft.network.chat.MutableComponent
 import net.minecraft.network.chat.Style
+import net.minecraft.world.scores.PlayerTeam
+//? if >=1.21.1 {
+import net.minecraft.world.scores.DisplaySlot
+//?}
 
 interface SignCacheInvalidator {
     fun `vibetranslate$invalidateSignCache`()
@@ -41,7 +47,13 @@ object WorldAndHudTranslationHook {
     private val reentrancyGuard = ThreadLocal.withInitial { false }
     private val bookRefreshCounter = AtomicLong(0L)
     private val e2eVerboseLog: Boolean = java.lang.Boolean.getBoolean("vibetranslate.e2e.log")
-    private val e2eLoggedSamples = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val e2eLoggedSamples = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var lastSidebarPlanMs: Long = 0L
+
+    @Volatile
+    private var sidebarCohesiveLineMap: Map<String, String> = emptyMap()
 
     private fun logE2eOnce(surface: String, translated: Component) {
         if (!e2eVerboseLog) return
@@ -101,6 +113,116 @@ object WorldAndHudTranslationHook {
         if (original == null) return null
         val out = translateFrameComponent(original, importance) ?: return null
         return out as? MutableComponent ?: out.copy()
+    }
+
+    /**
+     * Scoreboard & PlayerTeam translator with **Cohesive Multi-Line Sidebar Merging**.
+     *
+     * Periodically snapshots the active sidebar's ordered rows (<= once per 120ms, zero blocking),
+     * groups wrapped multi-line prose sentences via [MultiLineCohesionPlanner], translates each
+     * sentence as a whole, and maps each sidebar line back to its smoothly re-split Chinese slice.
+     */
+    fun translateScoreboardTeamComponent(original: MutableComponent?): MutableComponent? {
+        InboundChatHook.syncChatAltPeek()
+        if (original == null) return null
+        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return original
+
+        reentrancyGuard.set(true)
+        try {
+            val boundary = ClientSessionRuntime.activeDynamicBoundary()
+            val now = System.currentTimeMillis()
+            if (!boundary.isDormant && now - lastSidebarPlanMs >= 120L) {
+                lastSidebarPlanMs = now
+                refreshSidebarCohesionMap(boundary)
+            }
+
+            val rawKey = original.string.trim()
+            val cohesiveSlice = sidebarCohesiveLineMap[rawKey]
+            if (cohesiveSlice != null) {
+                val baseStyle = extractPrimaryStyle(original)
+                return Component.literal(cohesiveSlice).withStyle(baseStyle)
+            }
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.ScoreboardCohesion", t)
+        } finally {
+            reentrancyGuard.set(false)
+        }
+
+        return translateMutableFrameComponent(original, TextImportance.EPHEMERAL_HUD)
+    }
+
+    private fun refreshSidebarCohesionMap(boundary: dev.vibetranslate.core.boundary.TranslationBoundary) {
+        val mc = Minecraft.getInstance() ?: return
+        val level = mc.level ?: return
+        val scoreboard = level.scoreboard
+
+        //? if >=1.21.1 {
+        val objective = scoreboard.getDisplayObjective(DisplaySlot.SIDEBAR) ?: run {
+            sidebarCohesiveLineMap = emptyMap()
+            return
+        }
+        val orderedEntries = scoreboard.listPlayerScores(objective)
+            .filter { !it.isHidden }
+            .sortedWith(compareByDescending<net.minecraft.world.scores.PlayerScoreEntry> { it.value }.thenBy { it.owner.lowercase() })
+            .take(15)
+        val rawComponents = orderedEntries.map { entry ->
+            val team = scoreboard.getPlayersTeam(entry.owner)
+            PlayerTeam.formatNameForTeam(team, entry.ownerName())
+        }
+        //?}
+        //? if <=1.20.1 {
+        /*val objective = scoreboard.getDisplayObjective(1) ?: run {
+            sidebarCohesiveLineMap = emptyMap()
+            return
+        }
+        val orderedEntries = scoreboard.getPlayerScores(objective)
+            .filter { it.owner != null && !it.owner.startsWith("#") }
+            .sortedWith(compareByDescending<net.minecraft.world.scores.Score> { it.score }.thenBy { it.owner.lowercase() })
+            .take(15)
+        val rawComponents = orderedEntries.map { score ->
+            val team = scoreboard.getPlayersTeam(score.owner)
+            PlayerTeam.formatNameForTeam(team, Component.literal(score.owner))
+        }
+        *///?}
+
+        if (rawComponents.size < 2) {
+            sidebarCohesiveLineMap = emptyMap()
+            return
+        }
+
+        val plainLines = rawComponents.map { it.string }
+        val groups = MultiLineCohesionPlanner.planGroups(plainLines)
+        val newMap = HashMap<String, String>()
+
+        for (group in groups) {
+            if (!group.isMultiLine) continue
+            val res = ClientSessionRuntime.coordinator.resolveSyncOrEnqueue(
+                boundary = boundary,
+                rawText = group.mergedText,
+                importance = TextImportance.EPHEMERAL_HUD,
+                allowBoundaryProbing = true,
+                onTranslatedReady = null,
+            )
+            if (res is TranslationCoordinator.SyncResolution.Hit) {
+                val slices = MultiLineCohesionPlanner.splitTranslatedAcrossLines(res.translated, group.lineWeights)
+                for (offset in 0 until group.lineCount) {
+                    val key = plainLines[group.startIndex + offset].trim()
+                    if (key.isNotEmpty()) {
+                        newMap[key] = slices[offset]
+                    }
+                }
+            }
+        }
+        sidebarCohesiveLineMap = newMap
+    }
+
+    private fun extractPrimaryStyle(comp: Component): Style {
+        val ast = McComponentAstBridge.toAstNode(comp)
+        val first = ast.children.firstOrNull {
+            val c = it.content
+            c is dev.vibetranslate.core.pipeline.ComponentAstProjector.NodeContent.Text && c.value.isNotBlank()
+        }
+        return first?.style ?: comp.style
     }
 
     /**

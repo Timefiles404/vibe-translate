@@ -11,6 +11,7 @@ import dev.vibetranslate.core.diag.DiagnosticsEventCategory
 import dev.vibetranslate.core.model.Languages
 import dev.vibetranslate.core.model.OutboundPolicy
 import dev.vibetranslate.core.model.VibeTone
+import dev.vibetranslate.core.pipeline.GamerSlangGlossary
 import dev.vibetranslate.core.provider.ProviderBatchRequest
 import dev.vibetranslate.core.ux.DraftEscapeHatch
 import dev.vibetranslate.core.ux.OutboundDraftAnalyzer
@@ -1203,7 +1204,13 @@ object OutboundChatCapsuleController {
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
         val capturedEpoch = ClientSessionRuntime.epochManager.currentEpoch()
         val (masked, players) = ClientSessionRuntime.guard.shieldOnlinePlayers(draft)
-        val glossaryHints = boundary.glossary.matchingEntriesForPrompt(listOf(masked))
+        val boundaryHints = boundary.glossary.matchingEntriesForPrompt(listOf(masked))
+        val glossaryHints = GamerSlangGlossary.matchHints(
+            texts = listOf(masked),
+            sourceLang = sourceLang,
+            targetLang = targetLang,
+            boundaryHints = boundaryHints,
+        )
 
         ClientSessionRuntime.scope.launch {
             val finalMessage = runCatching {

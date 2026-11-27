@@ -384,7 +384,13 @@ class TranslationCoordinator(
             return
         }
 
-        val glossaryHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalizedTemplate))
+        val boundaryHints = boundary.glossary.matchingEntriesForPrompt(listOf(normalizedTemplate))
+        val glossaryHints = GamerSlangGlossary.matchHints(
+            texts = listOf(normalizedTemplate),
+            sourceLang = cacheKey.sourceLang,
+            targetLang = cacheKey.targetLang,
+            boundaryHints = boundaryHints,
+        )
         val translatedTemplate = runCatching {
             batchScheduler.enqueue(
                 boundaryKey = boundary.key,

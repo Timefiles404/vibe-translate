@@ -73,7 +73,12 @@ class BilibiliIndexTranslateProvider(
         request.texts.map { singleText ->
             async {
                 concurrencyGate.withPermit {
-                    translateSingleChecked(singleText, request.sourceLang, request.targetLang)
+                    translateSingleChecked(
+                        sourceText = singleText,
+                        sourceLang = request.sourceLang,
+                        targetLang = request.targetLang,
+                        glossaryHints = request.glossaryHints,
+                    )
                 }
             }
         }.awaitAll()
@@ -83,6 +88,7 @@ class BilibiliIndexTranslateProvider(
         sourceText: String,
         sourceLang: String,
         targetLang: String,
+        glossaryHints: Map<String, String> = emptyMap(),
     ): String {
         val srcName = humanReadableLanguageName(sourceLang, defaultName = "the source language")
         val tgtName = humanReadableLanguageName(targetLang, defaultName = "Simplified Chinese")
@@ -92,7 +98,13 @@ class BilibiliIndexTranslateProvider(
             append(srcName)
             append(" into ")
             append(tgtName)
-            append(". Preserve every ⟦0⟧, ⟦1⟧, {0}, and §P0§ placeholder verbatim. Output ONLY the translated text.")
+            append(". Preserve every ⟦0⟧, ⟦1⟧, {0}, and §P0§ placeholder verbatim.")
+            if (glossaryHints.isNotEmpty()) {
+                append(" Follow these Minecraft/gamer slang glossary mappings strictly: ")
+                append(glossaryHints.entries.take(12).joinToString("; ") { "${it.key} -> ${it.value}" })
+                append(".")
+            }
+            append(" Output ONLY the translated text.")
         }
 
         val payload = buildJsonObject {

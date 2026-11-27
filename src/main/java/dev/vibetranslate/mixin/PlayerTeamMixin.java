@@ -23,10 +23,7 @@ public abstract class PlayerTeamMixin {
     ) {
         if (team == null || !Minecraft.getInstance().isSameThread()) return;
         MutableComponent original = cir.getReturnValue();
-        MutableComponent translated = WorldAndHudTranslationHook.INSTANCE.translateMutableFrameComponent(
-                original,
-                TextImportance.EPHEMERAL_HUD
-        );
+        MutableComponent translated = WorldAndHudTranslationHook.INSTANCE.translateScoreboardTeamComponent(original);
         if (translated != null && translated != original) {
             cir.setReturnValue(translated);
         }
