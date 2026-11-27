@@ -1,6 +1,7 @@
 package dev.vibetranslate.core.vibe
 
 import dev.vibetranslate.core.auth.AuthEndpoints
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -13,12 +14,42 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
+/**
+ * TypeSafe AI System One question definitions:
+ * - `noul`: binary Bernoulli probability (`0..1`), no `criteria`
+ * - `choice`: discrete categories, `criteria` is a JSON object (`Map<String, String>`)
+ * - `score`: ordered scale (`0..N`), `criteria` is a JSON array (`List<String>`) per TokenDance SystemOne spec!
+ */
 @Serializable
 data class JevQuestion(
     val type: String,
     val instructions: String,
-    val criteria: Map<String, String>? = null,
-)
+    val criteria: JsonElement? = null,
+) {
+    companion object {
+        fun noul(instructions: String): JevQuestion = JevQuestion(
+            type = "noul",
+            instructions = instructions,
+            criteria = null,
+        )
+
+        fun choice(instructions: String, criteria: Map<String, String>): JevQuestion = JevQuestion(
+            type = "choice",
+            instructions = instructions,
+            criteria = buildJsonObject {
+                criteria.forEach { (k, v) -> put(k, v) }
+            },
+        )
+
+        fun score(instructions: String, criteria: List<String>): JevQuestion = JevQuestion(
+            type = "score",
+            instructions = instructions,
+            criteria = buildJsonArray {
+                criteria.forEach { add(JsonPrimitive(it)) }
+            },
+        )
+    }
+}
 
 @Serializable
 data class JevSystemOneRequest(
@@ -28,7 +59,7 @@ data class JevSystemOneRequest(
 )
 
 /**
- * Prebuilt System One (`bocha-jev-v1`) question schemas.
+ * Prebuilt System One (`ateve-jev-v1` / `bocha-jev-v1`) question schemas.
  *
  * Prompt Rule (AGENTS.md): `state` carries raw multilingual Minecraft context, while ALL
  * `instructions` and `criteria` descriptions MUST be written in clear, unambiguous atomic English sentences.
@@ -36,12 +67,10 @@ data class JevSystemOneRequest(
 object JevQuestionBank {
 
     val OUTBOUND_QUESTIONS: Map<String, JevQuestion> = linkedMapOf(
-        "should_translate" to JevQuestion(
-            type = "noul",
+        "should_translate" to JevQuestion.noul(
             instructions = "Should the player's outgoing chat draft be translated into the server's active conversation language so current participants can understand it?",
         ),
-        "target_lang" to JevQuestion(
-            type = "choice",
+        "target_lang" to JevQuestion.choice(
             instructions = "Which target language should the player's outgoing chat draft be translated into?",
             criteria = linkedMapOf(
                 "en" to "The active conversation participants are communicating in English.",
@@ -55,8 +84,7 @@ object JevQuestionBank {
                 "de" to "The active conversation participants are communicating in German.",
             ),
         ),
-        "vibe_tone" to JevQuestion(
-            type = "choice",
+        "vibe_tone" to JevQuestion.choice(
             instructions = "Which conversational tone best matches the current Minecraft chat atmosphere?",
             criteria = linkedMapOf(
                 "casual_gamer" to "Informal multiplayer gamer slang, concise abbreviations, and natural chat flow.",
@@ -67,8 +95,7 @@ object JevQuestionBank {
     )
 
     val TERM_CLASSIFICATION_QUESTIONS: Map<String, JevQuestion> = linkedMapOf(
-        "term_category" to JevQuestion(
-            type = "choice",
+        "term_category" to JevQuestion.choice(
             instructions = "Classify how this short Minecraft UI or item text should be handled by a localization system.",
             criteria = linkedMapOf(
                 "natural_sentence" to "A complete phrase, description, dialogue line, or quest sentence that should be translated naturally.",
@@ -80,18 +107,16 @@ object JevQuestionBank {
     )
 
     val BOUNDARY_PROFILING_QUESTIONS: Map<String, JevQuestion> = linkedMapOf(
-        "translation_necessity" to JevQuestion(
-            type = "score",
+        "translation_necessity" to JevQuestion.score(
             instructions = "Rate how strongly the player needs automatic translation in this Minecraft environment based on the sampled texts and user language profile.",
-            criteria = linkedMapOf(
-                "0" to "No translation is needed because texts already match the player's preferred language.",
-                "1" to "Minimal translation is needed with only occasional foreign proper nouns.",
-                "2" to "Moderate translation is needed for mixed-language UI or multilingual chat.",
-                "3" to "Essential full translation is needed because almost all content is in a foreign language.",
+            criteria = listOf(
+                "No translation is needed because texts already match the player's preferred language.",
+                "Minimal translation is needed with only occasional foreign proper nouns.",
+                "Moderate translation is needed for mixed-language UI or multilingual chat.",
+                "Essential full translation is needed because almost all content is in a foreign language.",
             ),
         ),
-        "boundary_vibe" to JevQuestion(
-            type = "choice",
+        "boundary_vibe" to JevQuestion.choice(
             instructions = "Which Minecraft gameplay archetype best describes the sampled texts from this environment?",
             criteria = linkedMapOf(
                 "vanilla_survival" to "Standard survival gameplay, casual player chat, and vanilla item or advancement text.",
@@ -103,8 +128,7 @@ object JevQuestionBank {
     )
 
     val QUALITY_CHECK_QUESTIONS: Map<String, JevQuestion> = linkedMapOf(
-        "is_clean_and_faithful" to JevQuestion(
-            type = "noul",
+        "is_clean_and_faithful" to JevQuestion.noul(
             instructions = "Is the translated text faithful to the source meaning, free of hallucinated explanations or repetition loops, and preserving all ⟦index⟧, {slot}, and §Pi§ placeholders?",
         ),
     )

@@ -3,7 +3,8 @@ package dev.vibetranslate.core.pipeline
 /**
  * System 0 Do-Not-Translate Guard & Online Player Name Shielding.
  * Prevents translating slash commands, URLs, coordinates, pure numbers, Roman numerals,
- * resource paths, single-key hints, and protects online player IDs via immutable §Pi§ tokens.
+ * resource paths, single-key hints, leaderboard player rows (`PlayerName [GUILD]`),
+ * standalone Minecraft usernames, and protects online player IDs via immutable §Pi§ tokens.
  */
 class DoNotTranslateGuard {
 
@@ -25,12 +26,14 @@ class DoNotTranslateGuard {
         RESOURCE_LOCATION,
         KEY_HINT,
         ONLY_PLAYER_NAMES,
+        LEADERBOARD_OR_USERNAME,
     }
 
     @Volatile
     private var sortedOnlinePlayers: List<String> = emptyList()
 
     private val legacyFormattingRegex = Regex("""§[0-9a-fk-orxA-FK-ORX]""")
+    private val astMarkerRegex = Regex("""⟦\d+⟧""")
     private val urlRegex = Regex(
         """^(?:https?://\S+|www\.\S+|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d{2,5})?(?:/\S*)?)$""",
         RegexOption.IGNORE_CASE,
@@ -55,12 +58,23 @@ class DoNotTranslateGuard {
         """^(?:[A-Za-z0-9]|\[[A-Za-z0-9_+ -]{1,12}])$""",
     )
     private val playerPlaceholderOnlyRegex = Regex(
-        """^(?:§P\d+§|\s|[.,!?:;\[\]()<>-])*$""",
+        """^(?:§P\d+§|\[[^\]]{1,16}]|\s|[.,!?:;\[\]()<>-])*$""",
     )
+    // Matches Hypixel / RPG hologram leaderboard rows:
+    // e.g. "NightHeartless [MEOW]", "1. TheFirstOracle [RISING✪] - 42,100", "[MVP+] CoalOne", "#3 hokky0930 [200JP] 1,240"
+    private val leaderboardPlayerRowRegex = Regex(
+        """^(?:(?:#?\d+[.):]?)\s+)?(?:\[[^\]]{1,16}]\s+)?([A-Za-z0-9_]{3,16})(?:\s+\[[^\]]{1,16}])(?:\s*[-–—:]?\s*[\d,.\s/%kKmMbB]+)?$""",
+    )
+    // Matches ranked player rows without guild tag: e.g. "1. NightHeartless - 1,234" or "#5 engie_ninja: 420"
+    private val rankedPlayerScoreRegex = Regex(
+        """^(?:#?\d+[.):])\s+([A-Za-z0-9_]{3,16})\s*[-–—:]\s*[\d,.\s/%kKmMbB]+$""",
+    )
+    // Matches rank-prefixed player nametag only: e.g. "[MVP+] Oberrouge", "[VIP] Steve_99"
+    private val rankPrefixPlayerOnlyRegex = Regex(
+        """^\[[^\]]{1,16}]\s+[A-Za-z0-9_]{3,16}$""",
+    )
+    private val singleMcUsernameCandidateRegex = Regex("""^[A-Za-z0-9_]{3,16}$""")
 
-    /**
-     * Updates the active online player name list (longest-first to prevent prefix partial matches).
-     */
     fun updateOnlinePlayers(playerNames: Collection<String>) {
         sortedOnlinePlayers = playerNames
             .asSequence()
@@ -76,7 +90,7 @@ class DoNotTranslateGuard {
         if (trimmed.isEmpty()) return GuardDecision.Skip(SkipReason.BLANK_OR_SYMBOLS_ONLY)
         if (trimmed.startsWith("/")) return GuardDecision.Skip(SkipReason.SLASH_COMMAND)
 
-        val stripped = legacyFormattingRegex.replace(trimmed, "").trim()
+        val stripped = stripFormattingAndAst(trimmed)
         if (stripped.isEmpty() || !containsTranslatableLetter(stripped)) {
             return GuardDecision.Skip(SkipReason.BLANK_OR_SYMBOLS_ONLY)
         }
@@ -96,9 +110,16 @@ class DoNotTranslateGuard {
         if (keyHintRegex.matches(stripped)) {
             return GuardDecision.Skip(SkipReason.KEY_HINT)
         }
+        if (leaderboardPlayerRowRegex.matches(stripped) ||
+            rankedPlayerScoreRegex.matches(stripped) ||
+            rankPrefixPlayerOnlyRegex.matches(stripped) ||
+            looksLikeStandaloneUsername(stripped)
+        ) {
+            return GuardDecision.Skip(SkipReason.LEADERBOARD_OR_USERNAME)
+        }
 
         val (masked, players) = shieldOnlinePlayers(rawText)
-        val maskedStripped = legacyFormattingRegex.replace(masked, "").trim()
+        val maskedStripped = stripFormattingAndAst(masked)
         if (players.isNotEmpty() && playerPlaceholderOnlyRegex.matches(maskedStripped)) {
             return GuardDecision.Skip(SkipReason.ONLY_PLAYER_NAMES)
         }
@@ -144,6 +165,29 @@ class DoNotTranslateGuard {
             result = result.replace("§P${index}§", originalName)
         }
         return result
+    }
+
+    private fun stripFormattingAndAst(text: String): String {
+        val noAst = astMarkerRegex.replace(text, "")
+        return legacyFormattingRegex.replace(noAst, "").trim()
+    }
+
+    /**
+     * Detects standalone Minecraft usernames that are NOT normal English words:
+     * - Contains underscore (`engie_ninja`, `offlist_`, `mc_hi_qwq_`)
+     * - Mixes letters and digits (`hokky0930`, `tarakan2003`, `Player734`)
+     * - Internal CamelCase with >=2 uppercase letters and >=1 lowercase (`NightHeartless`, `SweetRachel`, `TheFirstOracle`)
+     */
+    private fun looksLikeStandaloneUsername(stripped: String): Boolean {
+        if (!singleMcUsernameCandidateRegex.matches(stripped)) return false
+        if (stripped.contains('_')) return true
+        val hasDigit = stripped.any { it.isDigit() }
+        val hasLetter = stripped.any { it.isLetter() }
+        if (hasDigit && hasLetter) return true
+
+        val hasLower = stripped.any { it.isLowerCase() }
+        val internalUpper = stripped.drop(1).any { it.isUpperCase() }
+        return hasLower && internalUpper
     }
 
     private fun containsTranslatableLetter(text: String): Boolean {

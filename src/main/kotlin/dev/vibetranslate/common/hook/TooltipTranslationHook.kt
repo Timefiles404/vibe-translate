@@ -36,7 +36,11 @@ object TooltipTranslationHook {
                 if (boundary.isDormant && !isServerAuthored) continue
 
                 val astRoot = McComponentAstBridge.toAstNode(originalLine)
-                val importance = if (i == 0) TextImportance.STANDARD_UI else TextImportance.HIGH_VALUE_LORE
+                val importance = if (i > 0 && originalLine.string.length >= 36) {
+                    TextImportance.HIGH_VALUE_LORE
+                } else {
+                    TextImportance.STANDARD_UI
+                }
 
                 val resolution = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
                     boundary = boundary,

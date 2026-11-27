@@ -288,7 +288,7 @@ object ClientSessionRuntime {
             category = DiagnosticsEventCategory.BOUNDARY,
             level = "INFO",
             summary = "Runtime bootstrapped (${packKey.id}, state=${packBoundary.state})",
-            detail = "proxy=${httpTransport.proxySelector.describeActiveProxy()}",
+            detail = "route=${httpTransport.describeRoutingSummary()}",
         )
         VibeTranslateClient.logger.info(
             "[Vibe Translate] Session runtime ready (modpack boundary: {}, configRoot: {})",
@@ -448,7 +448,7 @@ object ClientSessionRuntime {
             osLocale = Locale.getDefault().toLanguageTag(),
             mcLocale = lastLocaleCode.ifBlank { "unknown" },
             preferredLanguage = profiler.preferredLanguage(),
-            detectedProxy = httpTransport.proxySelector.describeActiveProxy(),
+            detectedProxy = httpTransport.describeRoutingSummary(),
             sessionEpoch = epochManager.currentEpoch(),
             l1Entries = l1Cache.size(),
             l1Hits = diagnostics.l1Hits.get(),
@@ -522,8 +522,8 @@ object ClientSessionRuntime {
             try {
                 val results = ArrayList<ProbeResult>()
 
-                // 1. Proxy detection
-                val proxyDesc = httpTransport.proxySelector.describeActiveProxy()
+                // 1. Proxy routing mode
+                val proxyDesc = httpTransport.describeRoutingSummary()
                 results.add(ProbeResult("Proxy Route", true, 0L, proxyDesc))
 
                 // 2. Bilibili Index-Translate-9B live test

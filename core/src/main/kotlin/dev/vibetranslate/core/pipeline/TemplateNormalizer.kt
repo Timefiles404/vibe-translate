@@ -13,9 +13,10 @@ object TemplateNormalizer {
     )
 
     // Group 1 matches protected tokens that must NOT have their digits extracted;
-    // Group 2 matches standalone numeric/timer values (including comma-formatted numbers, decimals, mm:ss).
+    // Group 2 matches standalone numeric/timer values (including comma-formatted numbers, decimals, mm:ss,
+    // and numbers directly followed by common short game units like `439ms`, `12s`, `50%`, `100HP`, `2.5k`).
     private val TOKEN_OR_NUMBER_REGEX = Regex(
-        """(⟦\d+⟧|§[PM]\d+§|\{\d+\}|§[0-9a-fk-orxA-FK-ORX]|#[0-9a-fA-F]{6})|((?<![A-Za-z0-9_])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])\d+:\d{2}(?::\d{2})?(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_]))""",
+        """(⟦\d+⟧|§[PM]\d+§|\{\d+\}|§[0-9a-fk-orxA-FK-ORX]|#[0-9a-fA-F]{6})|((?<![A-Za-z0-9_])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?=(?:ms|s|m|h|d|k|M|B|HP|MP|XP|FE|RF|EU|tps|fps)?(?![A-Za-z0-9_]))|(?<![A-Za-z0-9_])\d+:\d{2}(?::\d{2})?(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?=(?:ms|s|m|h|d|k|M|B|HP|MP|XP|FE|RF|EU|tps|fps)?(?![A-Za-z0-9_])))""",
     )
 
     private val ARG_SLOT_REGEX = Regex("""\{(\d+)\}""")

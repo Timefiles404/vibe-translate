@@ -8,7 +8,11 @@ import dev.vibetranslate.core.net.HttpRequestSpec
 import dev.vibetranslate.core.net.HttpResponseData
 import dev.vibetranslate.core.net.HttpTransport
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -34,9 +38,27 @@ class System1VibeDecisionTest {
                     question.instructions.any { it.code in 0x4E00..0x9FFF },
                     "Non-English CJK found in instructions of $name",
                 )
-                question.criteria?.forEach { (k, desc) ->
-                    assertTrue(desc.endsWith('.'), "Criteria '$k' in '$name' should be a complete atomic sentence")
-                    assertFalse(desc.any { it.code in 0x4E00..0x9FFF }, "CJK found in criteria '$k'")
+                when (question.type) {
+                    "score" -> {
+                        val arr = question.criteria as? JsonArray
+                            ?: error("Score question '$name' criteria must be a JsonArray")
+                        assertTrue(arr.size >= 2)
+                        for (el in arr) {
+                            val desc = el.jsonPrimitive.content
+                            assertTrue(desc.endsWith('.'), "Criteria '$desc' in '$name' should be a complete atomic sentence")
+                            assertFalse(desc.any { it.code in 0x4E00..0x9FFF }, "CJK found in criteria '$desc'")
+                        }
+                    }
+                    "choice" -> {
+                        val obj = question.criteria as? JsonObject
+                            ?: error("Choice question '$name' criteria must be a JsonObject")
+                        assertTrue(obj.isNotEmpty())
+                        for ((k, el) in obj) {
+                            val desc = el.jsonPrimitive.content
+                            assertTrue(desc.endsWith('.'), "Criteria '$k' in '$name' should be a complete atomic sentence")
+                            assertFalse(desc.any { it.code in 0x4E00..0x9FFF }, "CJK found in criteria '$k'")
+                        }
+                    }
                 }
             }
         }
@@ -205,6 +227,30 @@ class System1VibeDecisionTest {
         val qc = engine.inspectQuality(QualityCheckContext("Slayer Sword", "屠戮之剑", "en", "zh-CN"))
         assertEquals(listOf("ateve-jev-v1", "bocha-jev-v1"), triedModels)
         assertTrue(qc.evaluatedByJev)
+        assertTrue(qc.isCleanAndFaithful)
+    }
+
+    @Test
+    fun `jev decision engine stops immediately on HTTP 429 without amplifying to secondary model`() = runTest {
+        val triedModels = mutableListOf<String>()
+        val rateLimitedTransport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequestSpec): HttpResponseData {
+                val model = Regex(""""model"\s*:\s*"([^"]+)"""").find(request.body.orEmpty())?.groupValues?.get(1).orEmpty()
+                triedModels.add(model)
+                return HttpResponseData(
+                    statusCode = 429,
+                    body = """{"code":"rate_limit_exceeded","message":"达到用户并发上限(10)"}""",
+                )
+            }
+        }
+        val engine = JevDecisionEngine(
+            httpTransport = rateLimitedTransport,
+            bearerTokenProvider = { "td-key" },
+        )
+        val adaptive = AdaptiveVibeDecisionEngine(jevEngine = engine, hasActiveToken = { true })
+        val qc = adaptive.inspectQuality(QualityCheckContext("Slayer Sword", "屠戮之剑", "en", "zh-CN"))
+        assertEquals(listOf("ateve-jev-v1"), triedModels)
+        assertFalse(qc.evaluatedByJev)
         assertTrue(qc.isCleanAndFaithful)
     }
 }

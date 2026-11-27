@@ -1,9 +1,20 @@
 package dev.vibetranslate.core.diag
 
+import dev.vibetranslate.core.model.Languages
+import dev.vibetranslate.core.model.OutboundPolicy
+import dev.vibetranslate.core.net.HttpRequestSpec
+import dev.vibetranslate.core.net.HttpResponseData
+import dev.vibetranslate.core.net.HttpTransport
+import dev.vibetranslate.core.net.StickyDirectFirstTransport
+import dev.vibetranslate.core.pipeline.DoNotTranslateGuard
+import dev.vibetranslate.core.pipeline.TemplateNormalizer
+import java.io.IOException
+import kotlinx.coroutines.test.runTest
 import dev.vibetranslate.core.provider.CircuitBreaker
 import dev.vibetranslate.core.provider.ManagedProviderSlot
 import dev.vibetranslate.core.provider.ProviderBatchRequest
 import dev.vibetranslate.core.provider.TranslationProvider
+import dev.vibetranslate.core.ux.OutboundDraftAnalyzer
 import dev.vibetranslate.core.ux.SplashCommandId
 import dev.vibetranslate.core.ux.SplashCommandPaletteStateMachine
 import java.nio.file.Files
@@ -203,5 +214,128 @@ class DiagnosticsAndPaletteTest {
         assertTrue(first != second)
         assertTrue(palette.onNavigateUp())
         assertEquals(first, palette.currentSelection()?.id)
+    }
+
+    @Test
+    fun `template normalizer extracts numbers with attached units and guard skips leaderboard usernames`() {
+        val pingNorm = TemplateNormalizer.normalize("⟦0⟧Ping: ⟦1⟧439ms")
+        assertEquals("⟦0⟧Ping: ⟦1⟧{0}ms", pingNorm.template)
+        assertEquals(listOf("439"), pingNorm.arguments)
+        assertEquals("⟦0⟧延迟：⟦1⟧439ms", TemplateNormalizer.restore("⟦0⟧延迟：⟦1⟧{0}ms", pingNorm.arguments))
+
+        val guard = DoNotTranslateGuard()
+        assertTrue(guard.inspect("⟦0⟧NightHeartless⟦1⟧ [MEOW]") is DoNotTranslateGuard.GuardDecision.Skip)
+        assertTrue(guard.inspect("⟦0⟧offlist_⟦1⟧ [ΘREBLΘ]") is DoNotTranslateGuard.GuardDecision.Skip)
+        assertTrue(guard.inspect("⟦0⟧TheFirstOracle⟦1⟧ [RISING✪]") is DoNotTranslateGuard.GuardDecision.Skip)
+        assertTrue(guard.inspect("⟦0⟧engie_ninja") is DoNotTranslateGuard.GuardDecision.Skip)
+        assertTrue(guard.inspect("⟦0⟧hokky0930⟦1⟧ [200JP]") is DoNotTranslateGuard.GuardDecision.Skip)
+        assertTrue(guard.inspect("⟦0⟧Quest Master") is DoNotTranslateGuard.GuardDecision.Proceed)
+        assertTrue(guard.inspect("⟦0⟧Weekly Wins") is DoNotTranslateGuard.GuardDecision.Proceed)
+        assertTrue(guard.inspect("⟦0⟧You can find the Arcade Machines") is DoNotTranslateGuard.GuardDecision.Proceed)
+    }
+
+    @Test
+    fun `outbound draft analyzer parses whispers and previews live language indicator badge`() {
+        val whisper = OutboundDraftAnalyzer.previewBadge(
+            rawDraft = "/msg Bob 一起打龙吗",
+            isBoundaryDormant = false,
+            boundaryDominantLang = Languages.EN,
+            outboundPolicy = OutboundPolicy.ALWAYS,
+            userPreferredLang = Languages.ZH_CN,
+        )
+        assertTrue(whisper.parsed.isWhisper)
+        assertEquals("/msg Bob ", whisper.parsed.commandPrefix)
+        assertEquals("一起打龙吗", whisper.parsed.messageBody)
+        assertEquals("私·→EN", whisper.label)
+        assertEquals(OutboundDraftAnalyzer.BadgeTone.TRANSLATE, whisper.tone)
+
+        val bypassWhisper = OutboundDraftAnalyzer.previewBadge(
+            rawDraft = "/r `你好朋友",
+            isBoundaryDormant = false,
+            boundaryDominantLang = Languages.EN,
+            outboundPolicy = OutboundPolicy.ALWAYS,
+            userPreferredLang = Languages.ZH_CN,
+        )
+        assertTrue(bypassWhisper.parsed.isEscapeBypass)
+        assertEquals("你好朋友", bypassWhisper.parsed.messageBody)
+        assertEquals(OutboundDraftAnalyzer.BadgeTone.BYPASS, bypassWhisper.tone)
+
+        val cmd = OutboundDraftAnalyzer.previewBadge(
+            rawDraft = "/spawn",
+            isBoundaryDormant = false,
+            boundaryDominantLang = Languages.EN,
+            outboundPolicy = OutboundPolicy.ALWAYS,
+            userPreferredLang = Languages.ZH_CN,
+        )
+        assertTrue(cmd.parsed.isCommandOnly)
+        assertEquals("CMD", cmd.label)
+    }
+
+    @Test
+    fun `sticky direct-first transport bypasses proxy by default and sticks host to proxy only after direct failure`() = runTest {
+        var now = 1_000L
+        val calls = mutableListOf<String>()
+        var failDirectForGoogle = true
+        var failProxyForGoogle = false
+
+        val direct = object : HttpTransport {
+            override suspend fun execute(request: HttpRequestSpec): HttpResponseData {
+                calls.add("DIRECT:${request.url}")
+                if (failDirectForGoogle && request.url.contains("googleapis.com")) {
+                    throw IOException("Connection timed out")
+                }
+                return HttpResponseData(200, "direct-ok")
+            }
+        }
+        val proxy = object : HttpTransport {
+            override suspend fun execute(request: HttpRequestSpec): HttpResponseData {
+                calls.add("PROXY:${request.url}")
+                if (failProxyForGoogle && request.url.contains("googleapis.com")) {
+                    throw IOException("Proxy refused")
+                }
+                return HttpResponseData(200, "proxy-ok")
+            }
+        }
+
+        val transport = StickyDirectFirstTransport(
+            directTransport = direct,
+            proxyTransport = proxy,
+            isProxyAvailable = { true },
+            stickyTtlMillis = 60_000L,
+            clockMillis = { now },
+        )
+
+        // 1. Reachable host (Bilibili) goes DIRECT and never touches proxy
+        val r1 = transport.execute(HttpRequestSpec("GET", "https://index-translate.bilibili.com/v1"))
+        assertEquals("direct-ok", r1.body)
+        assertEquals(listOf("DIRECT:https://index-translate.bilibili.com/v1"), calls)
+        assertFalse(transport.isHostStuckToProxy("index-translate.bilibili.com"))
+
+        // 2. Blocked host (Google) tries DIRECT first, fails over to PROXY, and sticks!
+        calls.clear()
+        val r2 = transport.execute(HttpRequestSpec("GET", "https://translate.googleapis.com/gtx"))
+        assertEquals("proxy-ok", r2.body)
+        assertEquals(
+            listOf(
+                "DIRECT:https://translate.googleapis.com/gtx",
+                "PROXY:https://translate.googleapis.com/gtx",
+            ),
+            calls,
+        )
+        assertTrue(transport.isHostStuckToProxy("translate.googleapis.com"))
+
+        // 3. Second call to Google skips DIRECT and goes straight to PROXY (sticky!)
+        calls.clear()
+        val r3 = transport.execute(HttpRequestSpec("GET", "https://translate.googleapis.com/gtx"))
+        assertEquals("proxy-ok", r3.body)
+        assertEquals(listOf("PROXY:https://translate.googleapis.com/gtx"), calls)
+
+        // 4. If proxy turns off later, fails back to DIRECT and unsticks
+        calls.clear()
+        failDirectForGoogle = false
+        failProxyForGoogle = true
+        val r4 = transport.execute(HttpRequestSpec("GET", "https://translate.googleapis.com/gtx"))
+        assertEquals("direct-ok", r4.body)
+        assertFalse(transport.isHostStuckToProxy("translate.googleapis.com"))
     }
 }

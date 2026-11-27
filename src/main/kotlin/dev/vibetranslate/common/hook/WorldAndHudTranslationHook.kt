@@ -60,6 +60,7 @@ object WorldAndHudTranslationHook {
         original: Component?,
         importance: TextImportance = TextImportance.EPHEMERAL_HUD,
     ): Component? {
+        InboundChatHook.syncChatAltPeek()
         if (original == null) return null
         if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return original
 

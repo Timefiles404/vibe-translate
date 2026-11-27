@@ -9,6 +9,7 @@ import dev.vibetranslate.core.model.VibeTone
 import dev.vibetranslate.core.net.HttpRequestSpec
 import dev.vibetranslate.core.net.HttpTransport
 import dev.vibetranslate.core.pipeline.DoNotTranslateGuard
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -184,17 +185,21 @@ class JevDecisionEngine(
     private val httpTransport: HttpTransport,
     private val bearerTokenProvider: () -> String?,
     private val endpointUrl: String = AuthEndpoints.TOKENDANCE_SYSTEM_ONE_URL,
-    private val requestTimeoutMillis: Long = 1_500L,
+    private val requestTimeoutMillis: Long = 1_800L,
     private val appUrl: String = AuthEndpoints.TOKENDANCE_APP_URL,
     private val models: List<String> = AuthEndpoints.TOKENDANCE_JEV_MODELS,
     private val onRecoveryAction: ((String) -> Unit)? = null,
     private val diagnostics: DiagnosticsRecorder? = null,
+    maxConcurrentRequests: Int = 4,
 ) : VibeDecisionEngine {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    // TokenDance enforces a per-user concurrency ceiling (10). Keeping client concurrency <= 4
+    // guarantees bursty tooltips/books never trigger HTTP 429 rate_limit_exceeded.
+    private val concurrencyGate = Semaphore(maxConcurrentRequests.coerceIn(1, 8))
 
     override suspend fun evaluateOutbound(ctx: OutboundContext): OutboundDecision {
-        val answers = postSystemOne("evaluateOutbound", JevQuestionBank.buildOutboundRequest(ctx))
+        val answers = postSystemOne("evaluateOutbound", JevQuestionBank.buildOutboundRequest(ctx), bestEffortOnly = false)
         val prob = JevResponseParser.readNoul(answers, "should_translate")
         val langChoice = JevResponseParser.readChoice(answers, "target_lang")
         val toneChoice = JevResponseParser.readChoice(answers, "vibe_tone")
@@ -216,7 +221,7 @@ class JevDecisionEngine(
     }
 
     override suspend fun classifyTerm(ctx: TermContext): TermDecision {
-        val answers = postSystemOne("classifyTerm", JevQuestionBank.buildTermRequest(ctx))
+        val answers = postSystemOne("classifyTerm", JevQuestionBank.buildTermRequest(ctx), bestEffortOnly = true)
         val choice = JevResponseParser.readChoice(answers, "term_category")
         val category = when (choice.selected) {
             "natural_sentence" -> TermCategory.NATURAL_SENTENCE
@@ -228,7 +233,7 @@ class JevDecisionEngine(
     }
 
     override suspend fun profileBoundary(ctx: BoundarySampleContext): BoundaryVibeDecision {
-        val answers = postSystemOne("profileBoundary", JevQuestionBank.buildBoundaryProfileRequest(ctx))
+        val answers = postSystemOne("profileBoundary", JevQuestionBank.buildBoundaryProfileRequest(ctx), bestEffortOnly = false)
         val necessity = JevResponseParser.readScore(answers, "translation_necessity")
         val vibe = JevResponseParser.readChoice(answers, "boundary_vibe")
         val archetype = when (vibe.selected) {
@@ -246,7 +251,7 @@ class JevDecisionEngine(
     }
 
     override suspend fun inspectQuality(ctx: QualityCheckContext): QualityDecision {
-        val answers = postSystemOne("inspectQuality", JevQuestionBank.buildQualityRequest(ctx))
+        val answers = postSystemOne("inspectQuality", JevQuestionBank.buildQualityRequest(ctx), bestEffortOnly = true)
         val prob = JevResponseParser.readNoul(answers, "is_clean_and_faithful")
         return QualityDecision(
             isCleanAndFaithful = prob >= 0.70,
@@ -255,78 +260,115 @@ class JevDecisionEngine(
         )
     }
 
-    private suspend fun postSystemOne(operation: String, payload: JevSystemOneRequest) = withTimeout(requestTimeoutMillis) {
+    private suspend fun postSystemOne(
+        operation: String,
+        payload: JevSystemOneRequest,
+        bestEffortOnly: Boolean,
+    ) = withTimeout(requestTimeoutMillis) {
         val token = bearerTokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("Missing TokenDance Bearer token for JevDecisionEngine")
-        val candidateModels = models.ifEmpty { listOf(payload.model) }
-        var lastError: Throwable? = null
-        val startNs = System.nanoTime()
 
-        for (candidateModel in candidateModels) {
-            val reqForModel = if (payload.model == candidateModel) payload else payload.copy(model = candidateModel)
-            val response = try {
-                httpTransport.execute(
-                    HttpRequestSpec(
-                        method = "POST",
-                        url = endpointUrl,
-                        headers = mapOf(
-                            "Authorization" to "Bearer $token",
-                            "Content-Type" to "application/json",
-                            "Accept" to "application/json",
-                            "X-App-URL" to appUrl,
-                        ),
-                        body = json.encodeToString(reqForModel),
-                        timeoutMillis = requestTimeoutMillis,
-                    ),
-                )
-            } catch (t: Throwable) {
-                lastError = t
-                continue
+        val acquired = if (bestEffortOnly) {
+            if (!concurrencyGate.tryAcquire()) {
+                // Concurrency slots are busy; fail fast to local heuristic without hitting remote 429!
+                throw IllegalStateException("Jev local concurrency gate busy (fallback to local heuristic)")
             }
-
-            if (response.isSuccess) {
-                val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
-                val parsed = JevResponseParser.extractAnswersObject(json.parseToJsonElement(response.body))
-                diagnostics?.recordJevCall(
-                    operation = operation,
-                    modelUsed = candidateModel,
-                    success = true,
-                    latencyMs = latencyMs,
-                )
-                return@withTimeout parsed
-            }
-
-            val recoveryAction = response.headers.entries
-                .firstOrNull { it.key.equals("TokenDance-Recovery-Action", ignoreCase = true) }
-                ?.value
-                ?.firstOrNull()
-                ?.trim()
-            if (!recoveryAction.isNullOrEmpty()) {
-                val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
-                diagnostics?.recordJevCall(
-                    operation = operation,
-                    modelUsed = candidateModel,
-                    success = false,
-                    latencyMs = latencyMs,
-                    recoveryAction = recoveryAction,
-                    error = "HTTP ${response.statusCode}: ${response.body.take(120)}",
-                )
-                runCatching { onRecoveryAction?.invoke(recoveryAction) }
-                // Account-level auth/balance/quota failures apply to all models; stop immediately.
-                throw IllegalStateException("Jev HTTP ${response.statusCode} ($recoveryAction): ${response.body.take(200)}")
-            }
-            lastError = IllegalStateException("Jev $candidateModel HTTP ${response.statusCode}: ${response.body.take(200)}")
+            true
+        } else {
+            concurrencyGate.acquire()
+            true
         }
 
-        val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
-        diagnostics?.recordJevCall(
-            operation = operation,
-            modelUsed = candidateModels.lastOrNull(),
-            success = false,
-            latencyMs = latencyMs,
-            error = lastError?.message ?: "All Jev models failed",
-        )
-        throw lastError ?: IllegalStateException("All Jev models failed")
+        try {
+            val candidateModels = models.ifEmpty { listOf(payload.model) }
+            var lastError: Throwable? = null
+            val startNs = System.nanoTime()
+
+            for (candidateModel in candidateModels) {
+                val reqForModel = if (payload.model == candidateModel) payload else payload.copy(model = candidateModel)
+                val response = try {
+                    httpTransport.execute(
+                        HttpRequestSpec(
+                            method = "POST",
+                            url = endpointUrl,
+                            headers = mapOf(
+                                "Authorization" to "Bearer $token",
+                                "Content-Type" to "application/json",
+                                "Accept" to "application/json",
+                                "X-App-URL" to appUrl,
+                            ),
+                            body = json.encodeToString(reqForModel),
+                            timeoutMillis = requestTimeoutMillis,
+                        ),
+                    )
+                } catch (t: Throwable) {
+                    lastError = t
+                    continue
+                }
+
+                if (response.isSuccess) {
+                    val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
+                    val parsed = JevResponseParser.extractAnswersObject(json.parseToJsonElement(response.body))
+                    diagnostics?.recordJevCall(
+                        operation = operation,
+                        modelUsed = candidateModel,
+                        success = true,
+                        latencyMs = latencyMs,
+                    )
+                    return@withTimeout parsed
+                }
+
+                val recoveryAction = response.headers.entries
+                    .firstOrNull { it.key.equals("TokenDance-Recovery-Action", ignoreCase = true) }
+                    ?.value
+                    ?.firstOrNull()
+                    ?.trim()
+                if (!recoveryAction.isNullOrEmpty()) {
+                    val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
+                    diagnostics?.recordJevCall(
+                        operation = operation,
+                        modelUsed = candidateModel,
+                        success = false,
+                        latencyMs = latencyMs,
+                        recoveryAction = recoveryAction,
+                        error = "HTTP ${response.statusCode}: ${response.body.take(120)}",
+                    )
+                    runCatching { onRecoveryAction?.invoke(recoveryAction) }
+                    // Account-level auth/balance/quota failures apply to all models; stop immediately.
+                    throw IllegalStateException("Jev HTTP ${response.statusCode} ($recoveryAction): ${response.body.take(200)}")
+                }
+
+                // HTTP 429 is user-level concurrency/rate-limit: never amplify by trying a second model!
+                if (response.statusCode == 429) {
+                    val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
+                    val msg = "Jev $candidateModel HTTP 429: ${response.body.take(160)}"
+                    diagnostics?.recordJevCall(
+                        operation = operation,
+                        modelUsed = candidateModel,
+                        success = false,
+                        latencyMs = latencyMs,
+                        error = msg,
+                    )
+                    throw IllegalStateException(msg)
+                }
+
+                lastError = IllegalStateException("Jev $candidateModel HTTP ${response.statusCode}: ${response.body.take(200)}")
+            }
+
+            val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
+            diagnostics?.recordJevCall(
+                operation = operation,
+                modelUsed = candidateModels.lastOrNull(),
+                success = false,
+                latencyMs = latencyMs,
+                error = lastError?.message ?: "All Jev models failed",
+            )
+            throw lastError ?: IllegalStateException("All Jev models failed")
+        } finally {
+            if (acquired) {
+                concurrencyGate.release()
+            }
+        }
     }
 }
 

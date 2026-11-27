@@ -105,7 +105,7 @@ class MicroBatchScheduler(
             bucket.items[normalizedTemplate] = created
 
             if (bucket.items.size >= maxBatchSize) {
-                bucket.timerJob?.cancel()
+                bucket.timerJob?.cancel(null)
                 buckets.remove(key)
                 batchToFlushNow = key to bucket
             } else if (bucket.timerJob == null) {
@@ -422,6 +422,7 @@ class TranslationCoordinator(
         if (!allowPersistL2) return
 
         l1Cache.put(cacheKey, translatedTemplate)
+        diagnostics?.recordTranslatedSample(normalizedTemplate, translatedTemplate)
         if (importance != TextImportance.EPHEMERAL_HUD) {
             l2Store.put(cacheKey.sourceLang, cacheKey.targetLang, cacheKey.normalizedTemplate, translatedTemplate)
         }

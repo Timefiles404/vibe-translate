@@ -156,9 +156,22 @@ class DiagnosticsRecorder(
     private val hookErrors = ConcurrentHashMap<String, MutableHookError>()
     private val eventsLock = Any()
     private val recentEvents = ArrayDeque<DiagnosticsEvent>(maxEvents)
+    private val notableIssues = ArrayDeque<DiagnosticsEvent>(40)
+    private val recentSamples = ArrayDeque<Pair<String, String>>(16)
 
     @Volatile
     private var latestProbes: List<ProbeResult> = emptyList()
+
+    fun recordTranslatedSample(source: String, translated: String) {
+        val s = sanitizeSecrets(source).replace("\n", " ").take(90)
+        val t = sanitizeSecrets(translated).replace("\n", " ").take(90)
+        synchronized(eventsLock) {
+            if (recentSamples.size >= 16) {
+                recentSamples.removeFirst()
+            }
+            recentSamples.addLast(s to t)
+        }
+    }
 
     fun recordL1Hit() {
         l1Hits.incrementAndGet()
@@ -284,6 +297,12 @@ class DiagnosticsRecorder(
                 recentEvents.removeFirst()
             }
             recentEvents.addLast(ev)
+            if (level == "WARN" || level == "ERROR") {
+                if (notableIssues.size >= 40) {
+                    notableIssues.removeFirst()
+                }
+                notableIssues.addLast(ev)
+            }
         }
         if (liveTraceEnabled) {
             val line = buildString {
@@ -375,6 +394,8 @@ class DiagnosticsRecorder(
         val jev = snapshotJev()
         val errors = snapshotHookErrors()
         val events = snapshotEvents(80)
+        val warnings = synchronized(eventsLock) { notableIssues.toList().reversed() }
+        val samples = synchronized(eventsLock) { recentSamples.toList().reversed() }
         val probes = latestProbeResults()
         val totalLookups = env.l1Hits + env.l1Misses
         val hitRate = if (totalLookups > 0L) {
@@ -383,8 +404,42 @@ class DiagnosticsRecorder(
             "N/A"
         }
 
+        val findings = ArrayList<String>()
+        if (env.activeBoundary.state == "DORMANT") {
+            findings.add("Active boundary `${env.activeBoundary.boundaryId}` is `DORMANT` (dominant=`${env.activeBoundary.dominantLanguage}`) — translation is currently bypassed.")
+        }
+        for (p in providers) {
+            if (p.circuitState != "CLOSED") {
+                findings.add("Provider `${p.providerId}` circuit is `${p.circuitState}` (failures=${p.failures}, lastError=${p.lastError ?: "-"}).")
+            } else if (p.failures > 0L) {
+                findings.add("Provider `${p.providerId}` had ${p.failures}/${p.calls} failures (last: ${p.lastError ?: "-"}).")
+            }
+        }
+        if (jev.fallbacks > 0L) {
+            findings.add("System 1 Jev had ${jev.fallbacks}/${jev.calls} fallbacks (lastError=${jev.lastError ?: "-"}, recovery=${jev.lastRecoveryAction ?: "none"}).")
+        }
+        if (errors.isNotEmpty()) {
+            findings.add("${errors.size} Hook exception surfaces recorded (see Captured Hook Errors below).")
+        }
+        val pipelineWarns = warnings.count { it.category == DiagnosticsEventCategory.PIPELINE }
+        if (pipelineWarns > 0) {
+            findings.add("$pipelineWarns pipeline warnings recorded (check Notable Warnings & Errors below).")
+        }
+
         val raw = buildString {
             appendLine("# Vibe Translate Diagnostics Report")
+            appendLine()
+            appendLine("## Key Findings (Auto-Summary)")
+            appendLine()
+            if (findings.isEmpty()) {
+                appendLine("- All systems nominal (0 hook errors, all provider circuits `CLOSED`, active boundary `${env.activeBoundary.state}`).")
+            } else {
+                for (f in findings) {
+                    appendLine("- $f")
+                }
+            }
+            appendLine()
+            appendLine("## Environment")
             appendLine()
             appendLine("- **Generated At**: `$generatedAt`")
             appendLine("- **Mod Version**: `${env.modVersion}`")
@@ -464,6 +519,31 @@ class DiagnosticsRecorder(
                 }
             }
             appendLine()
+            if (warnings.isNotEmpty()) {
+                appendLine("## Notable Warnings & Errors (Persistent, max 40)")
+                appendLine()
+                appendLine("```text")
+                for (w in warnings) {
+                    val ts = SHORT_TIME_FMT.format(Instant.ofEpochMilli(w.timestampMs).atZone(ZoneId.systemDefault()))
+                    append("[$ts][${w.category.name}][${w.level}] ${w.summary}")
+                    if (w.detail.isNotEmpty()) append(" :: ${w.detail}")
+                    appendLine()
+                }
+                appendLine("```")
+                appendLine()
+            }
+
+            if (samples.isNotEmpty()) {
+                appendLine("## Recent Translated Samples (Newest First, max 16)")
+                appendLine()
+                appendLine("| Source Template | Translated Output |")
+                appendLine("| :--- | :--- |")
+                for ((src, out) in samples) {
+                    appendLine("| `${src.replace("|", "\\|")}` | `${out.replace("|", "\\|")}` |")
+                }
+                appendLine()
+            }
+
             appendLine("## Recent Pipeline Events (Newest First, max 80)")
             appendLine()
             if (events.isEmpty()) {
@@ -558,7 +638,11 @@ class DiagnosticsRecorder(
                 when {
                     os.contains("win") -> {
                         val winPath = absFile.toString().replace('/', File.separatorChar)
-                        ProcessBuilder("explorer.exe", "/select,$winPath").start()
+                        // IMPORTANT: On Windows, passing `"/select,$winPath"` as a single arg causes Java ProcessBuilder
+                        // to wrap the entire arg in quotes when `winPath` contains spaces (e.g. `Mine In Abyss Modpack`),
+                        // which breaks explorer.exe's `/select,` parser and falls back to opening Documents.
+                        // Passing `"/select,"` and `winPath` as separate args produces `explorer.exe /select, "D:\...\file.md"`.
+                        ProcessBuilder("explorer.exe", "/select,", winPath).start()
                     }
                     os.contains("mac") -> {
                         ProcessBuilder("open", "-R", absFile.toString()).start()

@@ -13,6 +13,7 @@ import dev.vibetranslate.core.model.OutboundPolicy
 import dev.vibetranslate.core.model.VibeTone
 import dev.vibetranslate.core.provider.ProviderBatchRequest
 import dev.vibetranslate.core.ux.DraftEscapeHatch
+import dev.vibetranslate.core.ux.OutboundDraftAnalyzer
 import dev.vibetranslate.core.ux.SplashCommandCategory
 import dev.vibetranslate.core.ux.SplashCommandEntry
 import dev.vibetranslate.core.ux.SplashCommandId
@@ -45,6 +46,7 @@ object OutboundChatCapsuleController {
     private sealed interface ClickAction {
         data class SelectPolicy(val policy: OutboundPolicy) : ClickAction
         data class ExecuteSplashCommand(val entry: SplashCommandEntry) : ClickAction
+        data object ToggleSplashFromBadge : ClickAction
         data object OpenDevPanel : ClickAction
         data object QuickExportDiag : ClickAction
         data object QuickToggleTrace : ClickAction
@@ -82,6 +84,9 @@ object OutboundChatCapsuleController {
     private var interceptedDraftPendingSend: String? = null
 
     @Volatile
+    private var interceptedCommandPrefix: String = ""
+
+    @Volatile
     private var bypassNextHandleInput: Boolean = false
 
     @Volatile
@@ -106,6 +111,7 @@ object OutboundChatCapsuleController {
         activeChatInput = null
         conflictCapsuleVisible = false
         interceptedDraftPendingSend = null
+        interceptedCommandPrefix = ""
         capturedTokenForEscRestore = null
         paletteScrollTop = 0
         currentHitBoxes = emptyList()
@@ -308,6 +314,16 @@ object OutboundChatCapsuleController {
                 capturedTokenForEscRestore = null
                 executeSplashCommand(screen, inputBox, act.entry)
             }
+            ClickAction.ToggleSplashFromBadge -> {
+                if (palette.isOpen) {
+                    palette.close()
+                } else {
+                    conflictCapsuleVisible = false
+                    palette.openFromTripleSpace("")
+                    palette.onSpacePressed() // Lock directly into FOCUSED mode when clicked via badge
+                    paletteScrollTop = 0
+                }
+            }
             ClickAction.OpenDevPanel -> {
                 palette.close()
                 DeveloperDiagnosticsScreen.openOnMainThread()
@@ -343,11 +359,27 @@ object OutboundChatCapsuleController {
         painter: CapsulePainter,
     ) {
         if (inputBox != null) activeChatInput = inputBox
+        InboundChatHook.syncChatAltPeek()
         val mc = Minecraft.getInstance()
         val font = mc.font ?: return
 
         val boxes = ArrayList<HitBox>()
         panelBounds = null
+
+        // 0. Live Outbound Language Indicator Badge at the far left of the chat input bar
+        var badgeHoverTooltip: String? = null
+        if (inputBox != null) {
+            badgeHoverTooltip = renderOutboundLanguageBadge(
+                font = font,
+                inputBox = inputBox,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                mouseX = mouseX,
+                mouseY = mouseY,
+                painter = painter,
+                boxes = boxes,
+            )
+        }
 
         var anchorBottomY = screenHeight - 16
 
@@ -380,9 +412,101 @@ object OutboundChatCapsuleController {
         // 4. First-conflict Outbound Policy Capsule Bar (minimal inline 3-choice bar)
         if (conflictCapsuleVisible) {
             renderConflictPolicyCapsule(font, screenWidth, anchorBottomY, mouseX, mouseY, painter, boxes)
+            currentHitBoxes = boxes
+            return
+        }
+
+        // 5. Badge hover tooltip (when hovering the left language indicator badge)
+        if (badgeHoverTooltip != null) {
+            val tipComp = Component.literal(trimToWidth(font, badgeHoverTooltip, screenWidth - 16))
+            val tipW = font.width(tipComp) + 12
+            val tipTop = anchorBottomY - 14
+            painter.fillRect(4, tipTop, 4 + tipW, anchorBottomY, 0xE60B1220.toInt())
+            painter.fillRect(4, tipTop, 4 + tipW, tipTop + 1, 0xAA38BDF8.toInt())
+            painter.drawText(font, tipComp, 10, tipTop + 3, 0xFFE2E8F0.toInt())
         }
 
         currentHitBoxes = boxes
+    }
+
+    private fun renderOutboundLanguageBadge(
+        font: Font,
+        inputBox: EditBox,
+        screenWidth: Int,
+        screenHeight: Int,
+        mouseX: Int,
+        mouseY: Int,
+        painter: CapsulePainter,
+        boxes: MutableList<HitBox>,
+    ): String? {
+        val boundary = ClientSessionRuntime.activeDynamicBoundary()
+        val preview = OutboundDraftAnalyzer.previewBadge(
+            rawDraft = inputBox.value,
+            isBoundaryDormant = boundary.isDormant,
+            boundaryDominantLang = boundary.dominantLanguage,
+            outboundPolicy = boundary.outboundPolicy,
+            userPreferredLang = ClientSessionRuntime.profiler.preferredLanguage(),
+        )
+
+        val badgeLabel = preview.label
+        val badgeW = (font.width(badgeLabel) + 8).coerceIn(26, 58)
+        val x1 = 2
+        val x2 = x1 + badgeW
+        val y1 = screenHeight - 14
+        val y2 = screenHeight - 2
+
+        // Neatly offset the chat EditBox to the right of our indicator badge so text/cursor never overlap
+        val desiredInputX = x2 + 4
+        val desiredInputW = (screenWidth - desiredInputX - 4).coerceAtLeast(60)
+        if (inputBox.x != desiredInputX) {
+            inputBox.x = desiredInputX
+        }
+        if (inputBox.width != desiredInputW) {
+            inputBox.width = desiredInputW
+        }
+
+        val hovered = mouseX in x1..x2 && mouseY in y1..y2
+        val (bgColor, accentColor, textColor) = when (preview.tone) {
+            OutboundDraftAnalyzer.BadgeTone.TRANSLATE -> Triple(
+                if (hovered) 0xEE047857.toInt() else 0xDD065F46.toInt(),
+                0xFF34D399.toInt(),
+                0xFFECFDF5.toInt(),
+            )
+            OutboundDraftAnalyzer.BadgeTone.CONTEXTUAL -> Triple(
+                if (hovered) 0xEE0369A1.toInt() else 0xDD0C4A6E.toInt(),
+                0xFF38BDF8.toInt(),
+                0xFFE0F2FE.toInt(),
+            )
+            OutboundDraftAnalyzer.BadgeTone.ASK -> Triple(
+                if (hovered) 0xEEB45309.toInt() else 0xDD78350F.toInt(),
+                0xFFFBBF24.toInt(),
+                0xFFFEF3C7.toInt(),
+            )
+            OutboundDraftAnalyzer.BadgeTone.BYPASS -> Triple(
+                if (hovered) 0xEE92400E.toInt() else 0xDD713F12.toInt(),
+                0xFFFDE047.toInt(),
+                0xFFFEF9C3.toInt(),
+            )
+            OutboundDraftAnalyzer.BadgeTone.ORIGINAL -> Triple(
+                if (hovered) 0xEE334155.toInt() else 0xDD1E293B.toInt(),
+                0xFF94A3B8.toInt(),
+                0xFFE2E8F0.toInt(),
+            )
+            OutboundDraftAnalyzer.BadgeTone.COMMAND -> Triple(
+                if (hovered) 0xEE1E293B.toInt() else 0xCC0F172A.toInt(),
+                0xFF475569.toInt(),
+                0xFF94A3B8.toInt(),
+            )
+        }
+
+        painter.fillRect(x1, y1, x2, y2, bgColor)
+        painter.fillRect(x1, y1, x1 + 2, y2, accentColor)
+        val tw = font.width(badgeLabel)
+        val tx = x1 + 2 + ((badgeW - 2 - tw) / 2).coerceAtLeast(2)
+        painter.drawText(font, Component.literal(badgeLabel), tx, y1 + 2, textColor)
+        boxes.add(HitBox(ClickAction.ToggleSplashFromBadge, x1, y1, x2, y2))
+
+        return if (hovered) preview.tooltip else null
     }
 
     private fun renderDeveloperQuickBar(
@@ -836,28 +960,27 @@ object OutboundChatCapsuleController {
         }
 
         val rawDraft = inputBox.value
-        val trimmed = rawDraft.trim()
-        if (trimmed.isEmpty() || trimmed.startsWith("/")) {
+        val parsed = OutboundDraftAnalyzer.parse(rawDraft)
+        val body = parsed.messageBody.trim()
+        if (parsed.isCommandOnly || body.isEmpty()) {
             return false
         }
 
-        // 1. Single-backtick escape hatch (`message -> strip prefix and send untranslated once)
-        when (val escape = DraftEscapeHatch.inspect(rawDraft)) {
-            is DraftEscapeHatch.Result.BypassOnce -> {
-                ClientSessionRuntime.profiler.recordPlayerChatInput(escape.strippedMessage)
-                dispatchDirectChat(screen, escape.strippedMessage)
-                return true
-            }
-            is DraftEscapeHatch.Result.NormalDraft -> Unit
+        // 1. Single-backtick escape hatch (`message or /msg Bob `message -> strip prefix and send untranslated once)
+        if (parsed.isEscapeBypass) {
+            ClientSessionRuntime.profiler.recordPlayerChatInput(body)
+            val finalRaw = parsed.commandPrefix + body
+            dispatchDirectChat(screen, finalRaw)
+            return true
         }
 
-        ClientSessionRuntime.profiler.recordPlayerChatInput(trimmed)
+        ClientSessionRuntime.profiler.recordPlayerChatInput(body)
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
         if (boundary.isDormant || boundary.outboundPolicy == OutboundPolicy.NEVER) {
             return false
         }
 
-        val draftDetection = FastLanguageDetector.detect(trimmed)
+        val draftDetection = FastLanguageDetector.detect(body)
         val dominantLang = boundary.dominantLanguage.takeIf { it != Languages.UNKNOWN } ?: Languages.EN
 
         if (draftDetection.language == Languages.UNKNOWN ||
@@ -869,13 +992,15 @@ object OutboundChatCapsuleController {
         return when (boundary.outboundPolicy) {
             OutboundPolicy.NEVER -> false
             OutboundPolicy.UNSET -> {
-                interceptedDraftPendingSend = trimmed
+                interceptedDraftPendingSend = body
+                interceptedCommandPrefix = parsed.commandPrefix
                 conflictCapsuleVisible = true
                 true
             }
             OutboundPolicy.ALWAYS -> {
                 translateAndSendAsync(
-                    draft = trimmed,
+                    draft = body,
+                    commandPrefix = parsed.commandPrefix,
                     sourceLang = draftDetection.language,
                     targetLang = dominantLang,
                     vibeTone = VibeTone.CASUAL_GAMER,
@@ -884,7 +1009,13 @@ object OutboundChatCapsuleController {
                 true
             }
             OutboundPolicy.CONTEXTUAL -> {
-                evaluateContextualAndDispatch(trimmed, draftDetection.language, dominantLang, screen)
+                evaluateContextualAndDispatch(
+                    draft = body,
+                    commandPrefix = parsed.commandPrefix,
+                    sourceLang = draftDetection.language,
+                    dominantLang = dominantLang,
+                    screen = screen,
+                )
                 true
             }
         }
@@ -975,7 +1106,9 @@ object OutboundChatCapsuleController {
         conflictCapsuleVisible = false
 
         val pending = interceptedDraftPendingSend
+        val cmdPrefix = interceptedCommandPrefix
         interceptedDraftPendingSend = null
+        interceptedCommandPrefix = ""
 
         val policyLabel = when (chosen) {
             OutboundPolicy.ALWAYS -> "这个服都翻译 (ALWAYS)"
@@ -994,14 +1127,14 @@ object OutboundChatCapsuleController {
             ?: ClientSessionRuntime.profiler.preferredLanguage()
 
         when (chosen) {
-            OutboundPolicy.NEVER -> dispatchDirectChat(screen, pending)
+            OutboundPolicy.NEVER -> dispatchDirectChat(screen, cmdPrefix + pending)
             OutboundPolicy.ALWAYS -> {
                 inputBox.value = ""
-                translateAndSendAsync(pending, srcLang, dominantLang, VibeTone.CASUAL_GAMER)
+                translateAndSendAsync(pending, cmdPrefix, srcLang, dominantLang, VibeTone.CASUAL_GAMER)
                 closeChatScreen()
             }
             OutboundPolicy.CONTEXTUAL -> {
-                evaluateContextualAndDispatch(pending, srcLang, dominantLang, screen, forceAutoWhenAmbiguous = true)
+                evaluateContextualAndDispatch(pending, cmdPrefix, srcLang, dominantLang, screen, forceAutoWhenAmbiguous = true)
             }
             OutboundPolicy.UNSET -> Unit
         }
@@ -1009,6 +1142,7 @@ object OutboundChatCapsuleController {
 
     private fun evaluateContextualAndDispatch(
         draft: String,
+        commandPrefix: String,
         sourceLang: String,
         dominantLang: String,
         screen: ChatScreen,
@@ -1037,20 +1171,21 @@ object OutboundChatCapsuleController {
             when {
                 decision.action == OutboundAction.AUTO_TRANSLATE || forceAutoWhenAmbiguous -> {
                     mc.execute { closeChatScreen() }
-                    translateAndSendAsync(draft, sourceLang, decision.targetLanguage, decision.vibeTone)
+                    translateAndSendAsync(draft, commandPrefix, sourceLang, decision.targetLanguage, decision.vibeTone)
                 }
                 decision.action == OutboundAction.SEND_AS_IS -> {
                     mc.execute {
-                        sendPacketOnMainThread(draft, addToHistory = true)
+                        sendPacketOnMainThread(draft, commandPrefix = commandPrefix, addToHistory = true)
                         closeChatScreen()
                     }
                 }
                 else -> {
                     mc.execute {
                         interceptedDraftPendingSend = draft
+                        interceptedCommandPrefix = commandPrefix
                         conflictCapsuleVisible = true
                         if (currentActiveScreen(mc) !== screen) {
-                            sendPacketOnMainThread(draft, addToHistory = true)
+                            sendPacketOnMainThread(draft, commandPrefix = commandPrefix, addToHistory = true)
                         }
                     }
                 }
@@ -1060,6 +1195,7 @@ object OutboundChatCapsuleController {
 
     private fun translateAndSendAsync(
         draft: String,
+        commandPrefix: String,
         sourceLang: String,
         targetLang: String,
         vibeTone: VibeTone,
@@ -1088,7 +1224,12 @@ object OutboundChatCapsuleController {
 
             if (!ClientSessionRuntime.epochManager.isCallbackValid(capturedEpoch, boundary.key)) return@launch
             Minecraft.getInstance().execute {
-                sendPacketOnMainThread(finalMessage, addToHistory = true, rawHistoryEntry = draft)
+                sendPacketOnMainThread(
+                    messageToSend = finalMessage,
+                    commandPrefix = commandPrefix,
+                    addToHistory = true,
+                    rawHistoryEntry = commandPrefix + draft,
+                )
             }
         }
     }
@@ -1109,8 +1250,9 @@ object OutboundChatCapsuleController {
 
     private fun sendPacketOnMainThread(
         messageToSend: String,
+        commandPrefix: String = "",
         addToHistory: Boolean,
-        rawHistoryEntry: String = messageToSend,
+        rawHistoryEntry: String = commandPrefix + messageToSend,
     ) {
         val mc = Minecraft.getInstance()
         if (addToHistory) {
@@ -1121,8 +1263,14 @@ object OutboundChatCapsuleController {
             /*mc.gui.chat.addRecentChat(rawHistoryEntry)
             *///?}
         }
-        val clean = messageToSend.trim().take(256)
-        if (clean.isEmpty()) return
+        val cleanBody = messageToSend.trim()
+        if (cleanBody.isEmpty()) return
+        if (commandPrefix.startsWith("/")) {
+            val fullCmd = (commandPrefix + cleanBody).removePrefix("/").take(256)
+            mc.connection?.sendCommand(fullCmd)
+            return
+        }
+        val clean = cleanBody.take(256)
         val safeChat = if (clean.startsWith("/")) " $clean" else clean
         mc.connection?.sendChat(safeChat)
     }
