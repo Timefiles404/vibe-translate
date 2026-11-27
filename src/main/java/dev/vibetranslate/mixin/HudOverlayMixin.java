@@ -2,6 +2,7 @@ package dev.vibetranslate.mixin;
 
 import dev.vibetranslate.common.hook.HudOverlayMutator;
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook;
+import dev.vibetranslate.common.ux.HudAltInspectController;
 import dev.vibetranslate.core.model.TextImportance;
 import java.util.Objects;
 //? if >=26.2 {
@@ -16,8 +17,10 @@ import org.jetbrains.annotations.NotNull;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 //? if >=26.2 {
 @Mixin(Hud.class)
@@ -57,6 +60,11 @@ public abstract class HudOverlayMixin implements HudOverlayMutator {
         }
     }
 
+    @Inject(method = "tick(Z)V", at = @At("TAIL"))
+    private void vibetranslate$onHudTick(boolean paused, CallbackInfo ci) {
+        HudAltInspectController.INSTANCE.onClientTick();
+    }
+
     @ModifyVariable(method = "setOverlayMessage", at = @At("HEAD"), argsOnly = true)
     private Component vibetranslate$onSetOverlayMessage(Component message) {
         return WorldAndHudTranslationHook.INSTANCE.onHudSetOverlayMessage(this, message);
@@ -87,6 +95,7 @@ public abstract class HudOverlayMixin implements HudOverlayMutator {
     )
     private Component vibetranslate$redirectHeldItemNameModern(ItemStack stack) {
         Component original = stack.getHoverName();
+        WorldAndHudTranslationHook.INSTANCE.recordRawHeldItem(original);
         Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
                 original,
                 TextImportance.STANDARD_UI
@@ -106,6 +115,7 @@ public abstract class HudOverlayMixin implements HudOverlayMutator {
     )
     private Component vibetranslate$redirectHeldItemNameLegacy(ItemStack stack) {
         Component original = stack.getHoverName();
+        WorldAndHudTranslationHook.INSTANCE.recordRawHeldItem(original);
         Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
                 original,
                 TextImportance.STANDARD_UI

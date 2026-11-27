@@ -40,6 +40,21 @@ object InlineAnnotationOverlay {
         fun drawText(font: Font, text: Component, x: Int, y: Int, argb: Int)
     }
 
+    /**
+     * External frozen text line submitted by [HudAltInspectScreen] (Scoreboard, BossBar, ActionBar,
+     * Title/Subtitle, Held-Item Name, HUD Chat, and 3D-projected Holograms/Nametags).
+     */
+    data class FrozenHudLineSpec(
+        val component: Component?,
+        val formattedSeq: FormattedCharSequence?,
+        val x: Int,
+        val y: Int,
+        val height: Int = 10,
+        val scale: Double = 1.0,
+        val drawPillBackdrop: Boolean = true,
+        val drawText: Boolean = true,
+    )
+
     private data class RenderedTextLine(
         val plainText: String,
         val displayComponent: Component?,
@@ -377,6 +392,64 @@ object InlineAnnotationOverlay {
         painter.fillRect(leftX, hintY, leftX + hintW, hintY + 12, 0xCC111827.toInt())
         drawBorderOnly(painter, leftX, hintY, leftX + hintW, hintY + 12, 0x9938E8C6.toInt())
         painter.drawText(font, hintText, leftX + 5, hintY + 2, 0xFF8BE9FD.toInt())
+
+        renderSharedInteractiveLayers(painter, font, screenWidth, screenHeight, mouseX, mouseY)
+        renderToastIfActive(painter, screenWidth, screenHeight)
+    }
+
+    /**
+     * Renders screen-wide frozen HUD & 3D-projected text elements captured by [HudAltInspectScreen],
+     * reusing exact styled glyph advances, highlight outlines, click-only inspect cards, and drag popovers.
+     */
+    fun renderFrozenHudOverlay(
+        specs: List<FrozenHudLineSpec>,
+        screenWidth: Int,
+        screenHeight: Int,
+        mouseX: Int,
+        mouseY: Int,
+        painter: OverlayPainter,
+    ) {
+        val mc = Minecraft.getInstance() ?: return
+        val font = mc.font ?: return
+        val boundary = ClientSessionRuntime.activeDynamicBoundary()
+        val targetLang = ClientSessionRuntime.profiler.preferredLanguage()
+
+        val builtLines = ArrayList<RenderedTextLine>(specs.size)
+        for (spec in specs) {
+            val seq = spec.formattedSeq ?: spec.component?.visualOrderText ?: continue
+            val metrics = measureStyledLine(seq, font)
+            if (metrics.plainText.isBlank()) continue
+            val spans = TermHighlightScanner.scanLine(metrics.plainText, boundary.crowdsourced, targetLang)
+            val rLine = RenderedTextLine(
+                plainText = metrics.plainText,
+                displayComponent = spec.component,
+                charLeftX = metrics.charLeftX,
+                charRightX = metrics.charRightX,
+                minVisualX = metrics.minVisualX,
+                maxVisualX = metrics.maxVisualX,
+                x = spec.x,
+                y = spec.y,
+                height = spec.height,
+                scale = spec.scale,
+                highlights = spans,
+            )
+            builtLines.add(rLine)
+
+            if (spec.drawPillBackdrop) {
+                val px1 = spec.x + (metrics.minVisualX * spec.scale).toInt() - 3
+                val px2 = spec.x + (metrics.maxVisualX * spec.scale).toInt() + 3
+                if (px2 > px1) {
+                    painter.fillRect(px1, spec.y - 1, px2, spec.y + spec.height, 0xCC0D1321.toInt())
+                    drawBorderOnly(painter, px1, spec.y - 1, px2, spec.y + spec.height, 0x4438E8C6)
+                }
+            }
+
+            drawLineHighlightOutlines(painter, rLine, mouseX, mouseY)
+            if (spec.drawText && spec.component != null) {
+                painter.drawText(font, spec.component, spec.x, spec.y, 0xFFFFFFFF.toInt())
+            }
+        }
+        activeSurfaceLines = builtLines
 
         renderSharedInteractiveLayers(painter, font, screenWidth, screenHeight, mouseX, mouseY)
         renderToastIfActive(painter, screenWidth, screenHeight)

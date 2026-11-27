@@ -55,6 +55,62 @@ object WorldAndHudTranslationHook {
     @Volatile
     private var sidebarCohesiveLineMap: Map<String, String> = emptyMap()
 
+    // Lightweight recent raw-text registry for Crosshair Alt-Freeze Inspect Mode (`HudAltInspectScreen`)
+    private data class TimedComponent(val component: Component, val timestampMs: Long)
+
+    @Volatile
+    private var recentRawActionBar: TimedComponent? = null
+
+    @Volatile
+    private var recentRawTitle: TimedComponent? = null
+
+    @Volatile
+    private var recentRawSubtitle: TimedComponent? = null
+
+    @Volatile
+    private var recentRawHeldItem: TimedComponent? = null
+
+    private val recentRawBossBars = ConcurrentHashMap<String, TimedComponent>()
+    private val recentRawTextDisplays = ConcurrentHashMap<Int, TimedComponent>()
+
+    data class LiveHudRawSnapshot(
+        val actionBar: Component?,
+        val title: Component?,
+        val subtitle: Component?,
+        val heldItem: Component?,
+        val bossBars: List<Component>,
+        val textDisplaysByEntityId: Map<Int, Component>,
+    )
+
+    fun recordRawBossBar(original: Component?) {
+        if (original == null) return
+        val key = original.string.trim()
+        if (key.isNotEmpty()) {
+            recentRawBossBars[key] = TimedComponent(original, System.currentTimeMillis())
+        }
+    }
+
+    fun recordRawHeldItem(original: Component?) {
+        if (original == null) return
+        if (original.string.isNotBlank()) {
+            recentRawHeldItem = TimedComponent(original, System.currentTimeMillis())
+        }
+    }
+
+    fun snapshotRecentRawHud(): LiveHudRawSnapshot {
+        val now = System.currentTimeMillis()
+        recentRawBossBars.entries.removeIf { now - it.value.timestampMs > 1_800L }
+        recentRawTextDisplays.entries.removeIf { now - it.value.timestampMs > 2_500L }
+        return LiveHudRawSnapshot(
+            actionBar = recentRawActionBar?.takeIf { now - it.timestampMs <= 4_500L }?.component,
+            title = recentRawTitle?.takeIf { now - it.timestampMs <= 5_500L }?.component,
+            subtitle = recentRawSubtitle?.takeIf { now - it.timestampMs <= 5_500L }?.component,
+            heldItem = recentRawHeldItem?.takeIf { now - it.timestampMs <= 3_500L }?.component,
+            bossBars = recentRawBossBars.values.sortedBy { it.timestampMs }.map { it.component },
+            textDisplaysByEntityId = recentRawTextDisplays.mapValues { it.value.component },
+        )
+    }
+
     private fun logE2eOnce(surface: String, translated: Component) {
         if (!e2eVerboseLog) return
         val s = translated.string
@@ -271,6 +327,11 @@ object WorldAndHudTranslationHook {
      */
     fun translateTextDisplay(invalidator: TextDisplayCacheInvalidator, text: Component?): Component? {
         if (text == null) return null
+        (invalidator as? net.minecraft.world.entity.Entity)?.let { ent ->
+            if (text.string.isNotBlank()) {
+                recentRawTextDisplays[ent.id] = TimedComponent(text, System.currentTimeMillis())
+            }
+        }
         if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return text
 
         reentrancyGuard.set(true)
@@ -394,6 +455,9 @@ object WorldAndHudTranslationHook {
      * Event-driven HUD setter hook for ActionBar (`setOverlayMessage`), `setTitle`, and `setSubtitle`.
      */
     fun onHudSetOverlayMessage(hudMutator: HudOverlayMutator, message: Component?): Component? {
+        if (message != null && message.string.isNotBlank()) {
+            recentRawActionBar = TimedComponent(message, System.currentTimeMillis())
+        }
         return resolveHudEventComponent(
             original = message,
             importance = TextImportance.EPHEMERAL_HUD,
@@ -402,6 +466,9 @@ object WorldAndHudTranslationHook {
     }
 
     fun onHudSetTitle(hudMutator: HudOverlayMutator, title: Component?): Component? {
+        if (title != null && title.string.isNotBlank()) {
+            recentRawTitle = TimedComponent(title, System.currentTimeMillis())
+        }
         return resolveHudEventComponent(
             original = title,
             importance = TextImportance.STANDARD_UI,
@@ -410,6 +477,9 @@ object WorldAndHudTranslationHook {
     }
 
     fun onHudSetSubtitle(hudMutator: HudOverlayMutator, subtitle: Component?): Component? {
+        if (subtitle != null && subtitle.string.isNotBlank()) {
+            recentRawSubtitle = TimedComponent(subtitle, System.currentTimeMillis())
+        }
         return resolveHudEventComponent(
             original = subtitle,
             importance = TextImportance.STANDARD_UI,

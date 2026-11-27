@@ -17,6 +17,7 @@ public abstract class BossEventMixin {
     private void vibetranslate$onGetBossName(CallbackInfoReturnable<Component> cir) {
         if (!Minecraft.getInstance().isSameThread()) return;
         Component original = cir.getReturnValue();
+        WorldAndHudTranslationHook.INSTANCE.recordRawBossBar(original);
         Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
                 original,
                 TextImportance.EPHEMERAL_HUD
