@@ -8,6 +8,7 @@
     "${mod_authors}"
   ],
   "license": "${mod_license}",
+  "icon": "assets/vibetranslate/icon.png",
   "environment": "client",
   "entrypoints": {
     "client": [
