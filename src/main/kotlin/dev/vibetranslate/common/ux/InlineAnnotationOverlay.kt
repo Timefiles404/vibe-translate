@@ -43,12 +43,23 @@ object InlineAnnotationOverlay {
     private data class RenderedTextLine(
         val plainText: String,
         val displayComponent: Component?,
+        val charLeftX: FloatArray,
+        val charRightX: FloatArray,
+        val minVisualX: Float,
+        val maxVisualX: Float,
         val x: Int,
         val y: Int,
-        val width: Int,
         val height: Int,
         val scale: Double,
         val highlights: List<HighlightedSpan>,
+    )
+
+    private data class StyledLineMetrics(
+        val plainText: String,
+        val charLeftX: FloatArray,
+        val charRightX: FloatArray,
+        val minVisualX: Float,
+        val maxVisualX: Float,
     )
 
     private data class DragSelectionState(
@@ -260,25 +271,27 @@ object InlineAnnotationOverlay {
         painter.fillRect(bx + 1, by + 1, bx + bw - 1, by + 12, 0x441B3A4B)
         painter.drawText(
             font,
-            Component.literal("ALT 锁定 · 拖选词条标注 / 悬停查看词库").withStyle(ChatFormatting.AQUA),
+            Component.literal("ALT 锁定 · 拖选词条标注 / 点击高亮词查看").withStyle(ChatFormatting.AQUA),
             bx + 5,
             by + 2,
             0xFF7CE8FF.toInt(),
         )
 
-        // 2. Build interactive lines & render text + term highlight borders
+        // 2. Build interactive lines with exact styled glyph advances (respects negative spaces, custom fonts & bold)
         val rendered = ArrayList<RenderedTextLine>(frozen.lines.size)
         var curY = by + 15
         for (lineComp in frozen.lines) {
-            val plain = lineComp.string
-            val spans = TermHighlightScanner.scanLine(plain, boundary.crowdsourced, targetLang)
-            val lineW = font.width(plain)
+            val metrics = measureStyledLine(lineComp.visualOrderText, font)
+            val spans = TermHighlightScanner.scanLine(metrics.plainText, boundary.crowdsourced, targetLang)
             val rLine = RenderedTextLine(
-                plainText = plain,
+                plainText = metrics.plainText,
                 displayComponent = lineComp,
+                charLeftX = metrics.charLeftX,
+                charRightX = metrics.charRightX,
+                minVisualX = metrics.minVisualX,
+                maxVisualX = metrics.maxVisualX,
                 x = bx + 6,
                 y = curY,
-                width = lineW,
                 height = 10,
                 scale = 1.0,
                 highlights = spans,
@@ -286,7 +299,7 @@ object InlineAnnotationOverlay {
             rendered.add(rLine)
 
             // Draw highlight borders BEFORE text so glyphs remain 100% razor-sharp!
-            drawLineHighlightOutlines(painter, font, rLine)
+            drawLineHighlightOutlines(painter, rLine, mouseX, mouseY)
             painter.drawText(font, lineComp, bx + 6, curY, 0xFFFFFFFF.toInt())
             curY += 10
         }
@@ -328,35 +341,37 @@ object InlineAnnotationOverlay {
         val lineHeight = chatBridge.`vibetranslate$getChatLineHeight`().coerceAtLeast(8)
         val linesPerPage = chatBridge.`vibetranslate$getChatLinesPerPage`().coerceIn(1, 32)
         val baseY = screenHeight - 40
-        val leftX = (4.0 * scale).toInt()
+        val leftX = 4
 
         val builtLines = ArrayList<RenderedTextLine>()
         val visibleCount = minOf(linesPerPage, (trimmed.size - scrollPos).coerceAtLeast(0))
         for (i in 0 until visibleCount) {
             val msgLine = trimmed[i + scrollPos]
-            val plain = extractPlainText(msgLine.content())
-            if (plain.isBlank()) continue
+            val metrics = measureStyledLine(msgLine.content(), font)
+            if (metrics.plainText.isBlank()) continue
             val yTop = (baseY - (i + 1) * lineHeight * scale).toInt()
             val yBot = (baseY - i * lineHeight * scale).toInt()
-            val lineW = (font.width(plain) * scale).toInt()
-            val spans = TermHighlightScanner.scanLine(plain, boundary.crowdsourced, targetLang)
+            val spans = TermHighlightScanner.scanLine(metrics.plainText, boundary.crowdsourced, targetLang)
             val rLine = RenderedTextLine(
-                plainText = plain,
+                plainText = metrics.plainText,
                 displayComponent = null,
+                charLeftX = metrics.charLeftX,
+                charRightX = metrics.charRightX,
+                minVisualX = metrics.minVisualX,
+                maxVisualX = metrics.maxVisualX,
                 x = leftX,
                 y = yTop,
-                width = lineW,
                 height = (yBot - yTop).coerceAtLeast(8),
                 scale = scale,
                 highlights = spans,
             )
             builtLines.add(rLine)
-            drawLineHighlightOutlines(painter, font, rLine)
+            drawLineHighlightOutlines(painter, rLine, mouseX, mouseY)
         }
         activeSurfaceLines = builtLines
 
         // Subtle Alt-Inspect micro hint pill near top-left of chat area
-        val hintText = Component.literal("ALT 划词标注中 · 拖拽框选词语 / 点击高亮词投票").withStyle(ChatFormatting.AQUA)
+        val hintText = Component.literal("ALT 划词标注中 · 拖拽框选词语 / 点击高亮词查看投票").withStyle(ChatFormatting.AQUA)
         val hintW = font.width(hintText) + 10
         val hintY = (baseY - (visibleCount.coerceAtLeast(1) * lineHeight * scale).toInt() - 16).coerceAtLeast(6)
         painter.fillRect(leftX, hintY, leftX + hintW, hintY + 12, 0xCC111827.toInt())
@@ -413,10 +428,9 @@ object InlineAnnotationOverlay {
         }
 
         if (button != 0) return false
-        val font = Minecraft.getInstance()?.font ?: return false
 
         // 4. Hit-test active lines: start smart word-boundary drag (or pin clicked highlight on release)
-        val hit = hitTestLineAndChar(mx, my, font)
+        val hit = hitTestLineAndChar(mx, my)
         if (hit != null) {
             pinnedCard = null
             val (lineIdx, charIdx) = hit
@@ -442,10 +456,9 @@ object InlineAnnotationOverlay {
     fun onMouseDragged(mouseX: Double, mouseY: Double, button: Int): Boolean {
         val current = dragState ?: return false
         if (button != 0) return false
-        val font = Minecraft.getInstance()?.font ?: return false
         val line = activeSurfaceLines.getOrNull(current.lineIndex) ?: return false
 
-        val charIdx = pixelXToCharIndex(line, mouseX.toInt(), font)
+        val charIdx = pixelXToCharIndex(line, mouseX.toInt())
         val snapped = WordBoundarySnapper.snapDragSelection(line.plainText, current.anchorCharIndex, charIdx)
         dragState = current.copy(currentCharIndex = charIdx, snapped = snapped)
         return true
@@ -459,14 +472,13 @@ object InlineAnnotationOverlay {
         val line = activeSurfaceLines.getOrNull(finished.lineIndex) ?: return true
         val mx = mouseX.toInt()
         val my = mouseY.toInt()
-        val font = Minecraft.getInstance()?.font ?: return true
 
         val wasSimpleClick = kotlin.math.abs(finished.currentCharIndex - finished.anchorCharIndex) <= 1
         if (wasSimpleClick) {
-            // If user single-clicked an already-highlighted term -> pin its inspect & voting card!
+            // Single click on a highlighted term -> open its inspect & voting card!
             val clickedHighlight = findHighlightAtChar(line, finished.anchorCharIndex)
             if (clickedHighlight != null) {
-                val (hx1, _) = spanPixelRange(line, clickedHighlight.startIndex, clickedHighlight.endIndexExclusive, font)
+                val (hx1, _) = spanPixelRange(line, clickedHighlight.startIndex, clickedHighlight.endIndexExclusive)
                 pinnedCard = PinnedInspectCardState(
                     span = clickedHighlight,
                     anchorX = hx1,
@@ -477,7 +489,7 @@ object InlineAnnotationOverlay {
         }
 
         val snapped = finished.snapped ?: return true
-        val (sx1, _) = spanPixelRange(line, snapped.startIndex, snapped.endIndexExclusive, font)
+        val (sx1, _) = spanPixelRange(line, snapped.startIndex, snapped.endIndexExclusive)
         openInlinePopover(
             term = snapped.selectedText,
             anchorX = sx1.coerceAtLeast(mx - 20),
@@ -565,7 +577,7 @@ object InlineAnnotationOverlay {
             val line = activeSurfaceLines.getOrNull(activeDrag.lineIndex)
             val snapped = activeDrag.snapped
             if (line != null && snapped != null) {
-                val (sx1, sx2) = spanPixelRange(line, snapped.startIndex, snapped.endIndexExclusive, font)
+                val (sx1, sx2) = spanPixelRange(line, snapped.startIndex, snapped.endIndexExclusive)
                 drawGlowOutline(
                     painter = painter,
                     x1 = sx1 - 1,
@@ -587,37 +599,27 @@ object InlineAnnotationOverlay {
             return
         }
 
-        // 3. Pinned or Hovered Term Inspection Card
-        val inspectTarget: Triple<HighlightedSpan, Int, Int>? = when {
-            pinnedCard != null -> {
-                val p = pinnedCard!!
-                // Refresh resolvedTerm from live store so vote counts update instantaneously!
-                val freshSpan = refreshSpanFromStore(p.span)
-                if (freshSpan == null) {
-                    pinnedCard = null
-                    null
-                } else {
-                    Triple(freshSpan, p.anchorX, p.anchorY)
-                }
+        // 3. Click-Only Pinned Term Inspection Card (never auto-pops on hover so drag selection stays unobstructed!)
+        val pinned = pinnedCard
+        if (pinned != null) {
+            val freshSpan = refreshSpanFromStore(pinned.span)
+            if (freshSpan == null) {
+                pinnedCard = null
+            } else {
+                renderInspectCard(
+                    painter = painter,
+                    font = font,
+                    span = freshSpan,
+                    anchorX = pinned.anchorX,
+                    anchorY = pinned.anchorY,
+                    isPinned = true,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    mouseX = mouseX,
+                    mouseY = mouseY,
+                    buttons = buttons,
+                )
             }
-            activeDrag == null -> findHoveredHighlight(mouseX, mouseY, font)
-            else -> null
-        }
-
-        if (inspectTarget != null) {
-            renderInspectCard(
-                painter = painter,
-                font = font,
-                span = inspectTarget.first,
-                anchorX = inspectTarget.second,
-                anchorY = inspectTarget.third,
-                isPinned = pinnedCard != null,
-                screenWidth = screenWidth,
-                screenHeight = screenHeight,
-                mouseX = mouseX,
-                mouseY = mouseY,
-                buttons = buttons,
-            )
         }
 
         clickableRects = buttons
@@ -970,12 +972,54 @@ object InlineAnnotationOverlay {
     }
 
     // -------------------------------------------------------------------------
-    // Geometry & Highlight Helpers
+    // Geometry & Highlight Helpers (Exact Styled Glyph Advances)
     // -------------------------------------------------------------------------
 
-    private fun drawLineHighlightOutlines(painter: OverlayPainter, font: Font, line: RenderedTextLine) {
+    private fun measureStyledLine(seq: FormattedCharSequence, font: Font): StyledLineMetrics {
+        val sb = StringBuilder()
+        val leftList = ArrayList<Float>(64)
+        val rightList = ArrayList<Float>(64)
+        val splitter = font.splitter
+        var cursorX = 0.0f
+        var minVisual = Float.POSITIVE_INFINITY
+        var maxVisual = Float.NEGATIVE_INFINITY
+
+        seq.accept { _, style, codePoint ->
+            val cpStr = String(Character.toChars(codePoint))
+            val adv = splitter.stringWidth(FormattedCharSequence.forward(cpStr, style))
+            val startX = cursorX
+            val endX = cursorX + adv
+            if (adv > 0.0f) {
+                if (startX < minVisual) minVisual = startX
+                if (endX > maxVisual) maxVisual = endX
+            }
+            for (k in 0 until cpStr.length) {
+                leftList.add(startX)
+                rightList.add(endX)
+            }
+            sb.append(cpStr)
+            cursorX = endX
+            true
+        }
+
+        if (!minVisual.isFinite()) minVisual = 0.0f
+        if (!maxVisual.isFinite()) maxVisual = cursorX.coerceAtLeast(0.0f)
+
+        return StyledLineMetrics(
+            plainText = sb.toString(),
+            charLeftX = FloatArray(leftList.size) { leftList[it] },
+            charRightX = FloatArray(rightList.size) { rightList[it] },
+            minVisualX = minVisual,
+            maxVisualX = maxVisual,
+        )
+    }
+
+    private fun drawLineHighlightOutlines(painter: OverlayPainter, line: RenderedTextLine, mouseX: Int, mouseY: Int) {
+        val inRowY = mouseY in (line.y - 1)..(line.y + line.height)
         for (span in line.highlights) {
-            val (x1, x2) = spanPixelRange(line, span.startIndex, span.endIndexExclusive, font)
+            val (x1, x2) = spanPixelRange(line, span.startIndex, span.endIndexExclusive)
+            if (x2 <= x1) continue
+            val hovered = inRowY && dragState == null && popover == null && mouseX in (x1 - 1)..(x2 + 1)
             drawGlowOutline(
                 painter = painter,
                 x1 = x1 - 1,
@@ -983,8 +1027,8 @@ object InlineAnnotationOverlay {
                 x2 = x2 + 1,
                 y2 = line.y + line.height,
                 borderRgb = highlightColorRgb(span.source),
-                fillAlpha = 0x22,
-                borderAlpha = 0xB8,
+                fillAlpha = if (hovered) 0x3A else 0x20,
+                borderAlpha = if (hovered) 0xFF else 0xB4,
             )
         }
     }
@@ -1019,50 +1063,71 @@ object InlineAnnotationOverlay {
         painter.fillRect(x2 - 1, y1, x2, y2, argb)
     }
 
-    private fun spanPixelRange(line: RenderedTextLine, startIdx: Int, endIdx: Int, font: Font): Pair<Int, Int> {
-        val safeStart = startIdx.coerceIn(0, line.plainText.length)
-        val safeEnd = endIdx.coerceIn(safeStart, line.plainText.length)
-        val prefixW = (font.width(line.plainText.substring(0, safeStart)) * line.scale).toInt()
-        val endW = (font.width(line.plainText.substring(0, safeEnd)) * line.scale).toInt()
-        return (line.x + prefixW) to (line.x + endW)
+    private fun spanPixelRange(line: RenderedTextLine, startIdx: Int, endIdx: Int): Pair<Int, Int> {
+        val len = line.charLeftX.size
+        if (len == 0) return line.x to line.x
+        val safeStart = startIdx.coerceIn(0, len - 1)
+        val safeEnd = endIdx.coerceIn(safeStart + 1, len)
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        for (i in safeStart until safeEnd) {
+            val l = line.charLeftX[i]
+            val r = line.charRightX[i]
+            if (r > l) {
+                if (l < minX) minX = l
+                if (r > maxX) maxX = r
+            }
+        }
+        if (!minX.isFinite() || !maxX.isFinite()) {
+            val fallback = line.charLeftX[safeStart]
+            minX = fallback
+            maxX = fallback
+        }
+        return (line.x + (minX * line.scale).toInt()) to (line.x + (maxX * line.scale).toInt())
     }
 
-    private fun hitTestLineAndChar(mouseX: Int, mouseY: Int, font: Font): Pair<Int, Int>? {
+    private fun hitTestLineAndChar(mouseX: Int, mouseY: Int): Pair<Int, Int>? {
         for (idx in activeSurfaceLines.indices) {
             val line = activeSurfaceLines[idx]
-            if (mouseY in (line.y - 1)..(line.y + line.height) &&
-                mouseX in (line.x - 2)..(line.x + line.width + 4)
-            ) {
-                val charIdx = pixelXToCharIndex(line, mouseX, font)
+            val minPx = line.x + (line.minVisualX * line.scale).toInt() - 2
+            val maxPx = line.x + (line.maxVisualX * line.scale).toInt() + 4
+            if (mouseY in (line.y - 1)..(line.y + line.height) && mouseX in minPx..maxPx) {
+                val charIdx = pixelXToCharIndex(line, mouseX)
                 return idx to charIdx
             }
         }
         return null
     }
 
-    private fun pixelXToCharIndex(line: RenderedTextLine, mouseX: Int, font: Font): Int {
-        if (line.plainText.isEmpty()) return 0
-        val rel = ((mouseX - line.x).coerceAtLeast(0) / line.scale).toInt()
-        var acc = 0
-        for (i in 0 until line.plainText.length) {
-            val cw = font.width(line.plainText.substring(i, i + 1)).coerceAtLeast(1)
-            if (rel < acc + cw / 2) return i
-            acc += cw
-        }
-        return line.plainText.lastIndex
-    }
+    private fun pixelXToCharIndex(line: RenderedTextLine, mouseX: Int): Int {
+        val len = line.charLeftX.size
+        if (len == 0) return 0
+        val relX = ((mouseX - line.x) / line.scale).toFloat()
 
-    private fun findHoveredHighlight(mouseX: Int, mouseY: Int, font: Font): Triple<HighlightedSpan, Int, Int>? {
-        for (line in activeSurfaceLines) {
-            if (mouseY !in (line.y - 1)..(line.y + line.height)) continue
-            for (span in line.highlights) {
-                val (x1, x2) = spanPixelRange(line, span.startIndex, span.endIndexExclusive, font)
-                if (mouseX in (x1 - 2)..(x2 + 2)) {
-                    return Triple(span, x1, line.y)
-                }
+        // 1. Prefer exact visual hit on a visible positive-advance glyph
+        for (i in 0 until len) {
+            val l = line.charLeftX[i]
+            val r = line.charRightX[i]
+            if (r > l && relX >= l && relX <= r) {
+                return i
             }
         }
-        return null
+
+        // 2. Fallback to nearest visible glyph center (strictly ignoring negative-space control chars)
+        var bestIdx = 0
+        var bestDist = Float.POSITIVE_INFINITY
+        for (i in 0 until len) {
+            val l = line.charLeftX[i]
+            val r = line.charRightX[i]
+            if (r <= l) continue
+            val center = (l + r) * 0.5f
+            val dist = kotlin.math.abs(relX - center)
+            if (dist < bestDist) {
+                bestDist = dist
+                bestIdx = i
+            }
+        }
+        return bestIdx
     }
 
     private fun findHighlightAtChar(line: RenderedTextLine, charIdx: Int): HighlightedSpan? {
@@ -1075,15 +1140,6 @@ object InlineAnnotationOverlay {
         val targetLang = ClientSessionRuntime.profiler.preferredLanguage()
         val fresh: ResolvedTerm = boundary.crowdsourced.resolveTerm(span.canonicalTerm, targetLang) ?: return null
         return span.copy(resolvedTerm = fresh)
-    }
-
-    private fun extractPlainText(seq: FormattedCharSequence): String {
-        val sb = StringBuilder()
-        seq.accept { _, _, codePoint ->
-            sb.appendCodePoint(codePoint)
-            true
-        }
-        return sb.toString()
     }
 
     private fun trimStartToFit(font: Font, text: String, maxWidth: Int): String {

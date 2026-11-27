@@ -270,12 +270,44 @@ class TranslationCoordinator(
             }
         }
 
+        // 4.5 Deterministic §G0§ shielding for PERSONAL_LOCKED & CONSENSUS crowdsourced terms:
+        // guarantees 100% adherence across ALL providers (Bilibili/Edge/Google/MyMemory) with zero L2 race!
+        val (glossaryMaskedText, shieldedGlossaryTerms) = boundary.crowdsourced.shieldLockedTerms(
+            guardDecision.maskedText,
+            targetLang,
+        )
+        if (shieldedGlossaryTerms.isNotEmpty()) {
+            val remainingOutsideTokens = glossaryMaskedText
+                .replace(Regex("""⟦\d+⟧|§[PCMG]\d+§|§[0-9a-fk-orxA-FK-ORX]"""), "")
+                .trim()
+            if (remainingOutsideTokens.isEmpty() || !FancyFontNormalizer.containsTranslatableLetter(remainingOutsideTokens)) {
+                diagnostics?.recordL1Hit()
+                val restoredGlossary = boundary.crowdsourced.restoreLockedTerms(glossaryMaskedText, shieldedGlossaryTerms)
+                val fullyRestored = guard.restoreAll(
+                    restoredGlossary,
+                    guardDecision.shieldedPlayers,
+                    guardDecision.shieldedCommands,
+                )
+                return SyncResolution.Hit(fullyRestored)
+            }
+        }
+
         // 5. Language check: skip if text is already in user's preferred language
-        val detection = FastLanguageDetector.detect(guardDecision.maskedText)
+        val detection = FastLanguageDetector.detect(glossaryMaskedText)
         if (detection.language != Languages.UNKNOWN &&
             detection.confidence >= 0.65 &&
             Languages.isSameLanguageFamily(detection.language, targetLang)
         ) {
+            if (shieldedGlossaryTerms.isNotEmpty()) {
+                diagnostics?.recordL1Hit()
+                val restoredGlossary = boundary.crowdsourced.restoreLockedTerms(glossaryMaskedText, shieldedGlossaryTerms)
+                val fullyRestored = guard.restoreAll(
+                    restoredGlossary,
+                    guardDecision.shieldedPlayers,
+                    guardDecision.shieldedCommands,
+                )
+                return SyncResolution.Hit(fullyRestored)
+            }
             diagnostics?.recordBypassed()
             return SyncResolution.Bypassed(rawText)
         }
@@ -285,7 +317,7 @@ class TranslationCoordinator(
             ?: Languages.EN
 
         // 6. System 0 Dynamic Template Normalization + L1 LRU lookup
-        val normalized = TemplateNormalizer.normalize(guardDecision.maskedText)
+        val normalized = TemplateNormalizer.normalize(glossaryMaskedText)
         val cacheKey = TranslationCacheKey(
             boundaryKey = boundary.key,
             sourceLang = Languages.normalize(sourceLang),
@@ -296,7 +328,8 @@ class TranslationCoordinator(
         l1Cache.get(cacheKey)?.let { cachedTemplateTranslation ->
             diagnostics?.recordL1Hit()
             val withArgs = TemplateNormalizer.restore(cachedTemplateTranslation, normalized.arguments)
-            val fullyRestored = guard.restoreAll(withArgs, guardDecision.shieldedPlayers, guardDecision.shieldedCommands)
+            val withGlossary = boundary.crowdsourced.restoreLockedTerms(withArgs, shieldedGlossaryTerms)
+            val fullyRestored = guard.restoreAll(withGlossary, guardDecision.shieldedPlayers, guardDecision.shieldedCommands)
             return SyncResolution.Hit(fullyRestored)
         }
         diagnostics?.recordL1Miss()
@@ -307,8 +340,9 @@ class TranslationCoordinator(
             { translatedTemplate ->
                 if (epochManager.isCallbackValid(capturedEpoch, boundary.key)) {
                     val withArgs = TemplateNormalizer.restore(translatedTemplate, normalized.arguments)
+                    val withGlossary = boundary.crowdsourced.restoreLockedTerms(withArgs, shieldedGlossaryTerms)
                     onTranslatedReady(
-                        guard.restoreAll(withArgs, guardDecision.shieldedPlayers, guardDecision.shieldedCommands),
+                        guard.restoreAll(withGlossary, guardDecision.shieldedPlayers, guardDecision.shieldedCommands),
                     )
                 }
             }

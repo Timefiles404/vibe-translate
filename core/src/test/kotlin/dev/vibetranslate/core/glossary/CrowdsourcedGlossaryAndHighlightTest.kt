@@ -133,4 +133,18 @@ class CrowdsourcedGlossaryAndHighlightTest {
             assertTrue(spans[i].endIndexExclusive <= spans[i + 1].startIndex)
         }
     }
+
+    @Test
+    fun `locked personal annotation shields term with §G0§ so remote translators cannot mistranslate it`() {
+        val store = BoundaryCrowdsourcedStore(localPeerId = "peer_alice")
+        assertNotNull(store.submitAnnotation("Sea of Corpses", "亡骸之海", "zh-CN"))
+
+        val (masked, replacements) = store.shieldLockedTerms("⟦0⟧Entered the ⟦1⟧Sea of Corpses⟦2⟧!", "zh-CN")
+        assertEquals("⟦0⟧Entered the ⟦1⟧§G0§⟦2⟧!", masked)
+        assertEquals(listOf("亡骸之海"), replacements)
+
+        // Even a dumb prompt-less translator translating around §G0§ deterministically yields "亡骸之海"
+        val restored = store.restoreLockedTerms("⟦0⟧进入了 ⟦1⟧§G0§⟦2⟧！", replacements)
+        assertEquals("⟦0⟧进入了 ⟦1⟧亡骸之海⟦2⟧！", restored)
+    }
 }

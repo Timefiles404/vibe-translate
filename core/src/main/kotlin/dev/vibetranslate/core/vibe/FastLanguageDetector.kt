@@ -71,7 +71,7 @@ object FastLanguageDetector {
         "ein", "ich", "nde", "die", "der", "ung", "sch", "cht", "den", "gen", "ten", "ver",
     )
 
-    private val PLACEHOLDER_CLEAN_REGEX = Regex("""⟦\d+⟧|\{\d+\}|§P\d+§|§[0-9a-fk-orxA-FK-ORX]""")
+    private val PLACEHOLDER_CLEAN_REGEX = Regex("""⟦\d+⟧|\{\d+\}|§[PCMG]\d+§|§[0-9a-fk-orxA-FK-ORX]""")
     private val WORD_SPLIT_REGEX = Regex("""[^a-zA-ZÀ-ÿ0-9]+""")
 
     fun detect(rawText: String): LanguageDetection {

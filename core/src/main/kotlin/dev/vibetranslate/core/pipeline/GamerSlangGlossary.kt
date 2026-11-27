@@ -25,7 +25,7 @@ object GamerSlangGlossary {
         val target: String,
     )
 
-    private val PROTECTED_TOKEN_REGEX = Regex("""⟦\d+⟧|§[PCM]\d+§|\{\d+\}|§[0-9a-fk-orxA-FK-ORX]""")
+    private val PROTECTED_TOKEN_REGEX = Regex("""⟦\d+⟧|§[PCMG]\d+§|\{\d+\}|§[0-9a-fk-orxA-FK-ORX]""")
 
     /**
      * Layer 1: Unambiguous English chat abbreviations safe to expand in-place before sending to any translator.
