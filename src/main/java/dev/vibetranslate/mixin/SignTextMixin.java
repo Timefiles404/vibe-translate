@@ -13,7 +13,6 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(SignText.class)
@@ -21,6 +20,12 @@ public abstract class SignTextMixin implements SignCacheInvalidator {
 
     @Shadow
     private FormattedCharSequence[] renderMessages;
+
+    @Shadow
+    private boolean renderMessagedFiltered;
+
+    @Shadow
+    public abstract Component[] getMessages(boolean filtered);
 
     @Unique
     private boolean vibetranslate$lastAltState = false;
@@ -30,31 +35,36 @@ public abstract class SignTextMixin implements SignCacheInvalidator {
         this.renderMessages = null;
     }
 
-    @Inject(method = "getRenderMessages", at = @At("HEAD"))
-    private void vibetranslate$checkAltInvalidation(
+    @Inject(method = "getRenderMessages", at = @At("HEAD"), cancellable = true)
+    private void vibetranslate$onGetRenderMessages(
             boolean filtered,
             Function<Component, FormattedCharSequence> converter,
             CallbackInfoReturnable<FormattedCharSequence[]> cir
     ) {
         if (!Minecraft.getInstance().isSameThread()) return;
+
         boolean altNow = PlatformInputBridge.INSTANCE.isAltDown();
         if (altNow != this.vibetranslate$lastAltState) {
             this.vibetranslate$lastAltState = altNow;
             this.renderMessages = null;
         }
-    }
 
-    @ModifyVariable(method = "getRenderMessages", at = @At("HEAD"), argsOnly = true)
-    private Function<Component, FormattedCharSequence> vibetranslate$wrapSignLineConverter(
-            Function<Component, FormattedCharSequence> originalConverter
-    ) {
-        if (!Minecraft.getInstance().isSameThread()) {
-            return originalConverter;
+        if (this.renderMessages == null || this.renderMessagedFiltered != filtered) {
+            this.renderMessagedFiltered = filtered;
+            Component[] rawLines = this.getMessages(filtered);
+            Component[] translatedLines = altNow
+                    ? rawLines
+                    : WorldAndHudTranslationHook.INSTANCE.translateSignBlock(this, rawLines);
+            if (translatedLines == null) {
+                translatedLines = rawLines;
+            }
+            FormattedCharSequence[] built = new FormattedCharSequence[translatedLines.length];
+            for (int i = 0; i < translatedLines.length; i++) {
+                built[i] = converter.apply(translatedLines[i]);
+            }
+            this.renderMessages = built;
         }
-        SignCacheInvalidator self = this;
-        return line -> {
-            Component translated = WorldAndHudTranslationHook.INSTANCE.translateSignLine(self, line);
-            return originalConverter.apply(translated != null ? translated : line);
-        };
+        cir.setReturnValue(this.renderMessages);
+        cir.cancel();
     }
 }

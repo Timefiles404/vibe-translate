@@ -30,51 +30,66 @@ import net.minecraft.client.input.MouseButtonEvent
 //?}
 
 /**
- * Crosshair / In-World Alt-Freeze Controller.
+ * Crosshair / In-World Double-Tap `Alt` (Hold 2nd) Client-Only Screen-Freeze Controller.
  *
- * When playing in first-person crosshair mode (`mc.screen == null`) and holding `Alt` for >= 120ms,
- * seamlessly opens the 100% transparent [HudAltInspectScreen], freezing camera aim and releasing the
- * cursor so the player can freely drag-select & annotate ANY HUD or 3D-projected text on screen
- * (Sidebar Scoreboard, BossBar, ActionBar, Held-Item Name, Title/Subtitle, HUD Chat, and 3D Holograms).
- * Releasing `Alt` without an active input popover immediately returns to crosshair gameplay!
+ * - Single-hold `Alt`: pure 0ms original-text peek without interrupting movement or camera!
+ * - Double-Tap `Alt` (tap `Alt` once, then press & hold `Alt` a second time within 420ms):
+ *   opens the 100% transparent, non-pausing [HudAltInspectScreen] (client-only cursor/overlay freeze,
+ *   never pauses/freezes player or server ticks). Releasing `Alt` (when not typing in a popover),
+ *   pressing `Esc`, or right-clicking empty space snaps back to normal crosshair view immediately!
  */
 object HudAltInspectController {
 
-    private const val ALT_HOLD_DEBOUNCE_MS = 120L
+    private const val DOUBLE_TAP_WINDOW_MS = 420L
+    private const val FIRST_TAP_MAX_DURATION_MS = 320L
+    private const val SECOND_HOLD_MIN_MS = 80L
 
-    private var altHeldSinceMs: Long = 0L
+    private var prevAltDown: Boolean = false
+    private var pressStartMs: Long = 0L
+    private var lastShortTapReleaseMs: Long = 0L
+    private var secondPressActive: Boolean = false
     private var suppressUntilAltRelease: Boolean = false
 
     fun onClientTick() {
         val mc = Minecraft.getInstance() ?: return
         if (mc.level == null) {
-            altHeldSinceMs = 0L
-            suppressUntilAltRelease = false
+            resetState()
             return
         }
 
         val altDown = PlatformInputBridge.isAltDown()
-        if (!altDown) {
-            altHeldSinceMs = 0L
-            suppressUntilAltRelease = false
-            return
-        }
+        val now = System.currentTimeMillis()
 
         if (!mc.isWindowActive) {
-            altHeldSinceMs = 0L
+            prevAltDown = altDown
+            secondPressActive = false
             return
         }
 
-        if (currentScreen(mc) != null || suppressUntilAltRelease) {
+        if (altDown && !prevAltDown) {
+            pressStartMs = now
+            secondPressActive = (now - lastShortTapReleaseMs) in 1L..DOUBLE_TAP_WINDOW_MS
+        } else if (!altDown && prevAltDown) {
+            val heldDuration = now - pressStartMs
+            if (!secondPressActive && heldDuration in 1L..FIRST_TAP_MAX_DURATION_MS) {
+                lastShortTapReleaseMs = now
+            } else {
+                lastShortTapReleaseMs = 0L
+            }
+            secondPressActive = false
+            suppressUntilAltRelease = false
+        }
+        prevAltDown = altDown
+
+        if (!altDown || !secondPressActive || suppressUntilAltRelease) {
+            return
+        }
+        if (currentScreen(mc) != null) {
             return
         }
 
-        val now = System.currentTimeMillis()
-        if (altHeldSinceMs == 0L) {
-            altHeldSinceMs = now
-            return
-        }
-        if (now - altHeldSinceMs >= ALT_HOLD_DEBOUNCE_MS) {
+        if (now - pressStartMs >= SECOND_HOLD_MIN_MS) {
+            lastShortTapReleaseMs = 0L
             InboundChatHook.syncChatAltPeek()
             setCurrentScreen(mc, HudAltInspectScreen())
         }
@@ -100,6 +115,16 @@ object HudAltInspectController {
 
     internal fun markDismissedManually() {
         suppressUntilAltRelease = true
+        secondPressActive = false
+        lastShortTapReleaseMs = 0L
+    }
+
+    private fun resetState() {
+        prevAltDown = false
+        pressStartMs = 0L
+        lastShortTapReleaseMs = 0L
+        secondPressActive = false
+        suppressUntilAltRelease = false
     }
 }
 
@@ -186,6 +211,10 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自�
     //? if >=1.21.11 {
     override fun mouseClicked(event: MouseButtonEvent, doubleClick: Boolean): Boolean {
         if (InlineAnnotationOverlay.onMouseClicked(event.x(), event.y(), event.button())) return true
+        if (event.button() == 1 && !InlineAnnotationOverlay.isKeepOriginalPeekActive()) {
+            dismissImmediately()
+            return true
+        }
         return super.mouseClicked(event, doubleClick)
     }
 
@@ -214,6 +243,10 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自�
     //? if <=1.21.4 {
     /*override fun mouseClicked(mouseX: Double, mouseY: Double, button: Int): Boolean {
         if (InlineAnnotationOverlay.onMouseClicked(mouseX, mouseY, button)) return true
+        if (button == 1 && !InlineAnnotationOverlay.isKeepOriginalPeekActive()) {
+            dismissImmediately()
+            return true
+        }
         return super.mouseClicked(mouseX, mouseY, button)
     }
 
@@ -241,11 +274,15 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自�
     private fun handleKeyCode(keyCode: Int): Boolean {
         if (InlineAnnotationOverlay.onKeyPressed(keyCode)) return true
         if (keyCode == InputConstants.KEY_ESCAPE) {
-            HudAltInspectController.markDismissedManually()
-            Minecraft.getInstance()?.let { HudAltInspectController.setCurrentScreen(it, null) }
+            dismissImmediately()
             return true
         }
         return false
+    }
+
+    private fun dismissImmediately() {
+        HudAltInspectController.markDismissedManually()
+        Minecraft.getInstance()?.let { HudAltInspectController.setCurrentScreen(it, null) }
     }
 
     private fun checkAutoExit(): Boolean {
@@ -279,7 +316,7 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · Alt 自�
 
         // Compact top status pill
         val countHint = if (frozenSpecs.isEmpty()) "当前画面无捕获文本" else "已冻结 ${frozenSpecs.size} 条 HUD/全息文本"
-        val banner = Component.literal("✦ ALT 自由划词 · $countHint · 拖拽标注 / 点击高亮词查看 · 松开 Alt 返回")
+        val banner = Component.literal("✦ 双击 ALT 自由划词 · $countHint · 拖拽标注 / 点击高亮词查看 · 松开 Alt 或 Esc/右键秒回")
             .withStyle(ChatFormatting.AQUA)
         val bw = font.width(banner) + 14
         val bx = ((this.width - bw) / 2).coerceAtLeast(4)

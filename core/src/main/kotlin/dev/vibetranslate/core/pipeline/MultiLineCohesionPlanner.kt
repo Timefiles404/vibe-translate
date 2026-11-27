@@ -146,17 +146,29 @@ object MultiLineCohesionPlanner {
 
     private fun isProseLine(clean: String): Boolean {
         if (clean.length < 4) return false
-        if (separatorRegex.matches(clean)) return false
-        if (keyValueRowRegex.matches(clean)) return false
-        if (urlLikeRegex.containsMatchIn(clean)) return false
-        if (leaderboardRowRegex.matches(clean)) return false
+        if (containsCustomTexturePua(clean)) return false
+        val normalized = FancyFontNormalizer.normalize(clean)
+        if (separatorRegex.matches(normalized)) return false
+        if (keyValueRowRegex.matches(normalized)) return false
+        if (urlLikeRegex.containsMatchIn(normalized)) return false
+        if (leaderboardRowRegex.matches(normalized)) return false
         // Skip ALL-CAPS button/header labels like "CLICK TO VIEW", "RIGHT CLICK", "ARCADE GAMES"
-        val letters = clean.filter { Character.isLetter(it) }
+        val letters = normalized.filter { Character.isLetter(it) }
         if (letters.length < 3) return false
         val hasLower = letters.any { Character.isLowerCase(it) }
         val isAllAsciiLetters = letters.all { it.code < 128 }
         if (isAllAsciiLetters && !hasLower) return false
         return true
+    }
+
+    private fun containsCustomTexturePua(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            if (cp in 0xE000..0xF8FF || cp in 0xC0000..0x10FFFF) return true
+            i += Character.charCount(cp)
+        }
+        return false
     }
 
     private fun endsWithTerminalPunctuation(clean: String): Boolean {

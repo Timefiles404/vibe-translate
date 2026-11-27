@@ -150,7 +150,7 @@ object McComponentAstBridge {
      * This resets ONLY the font property back to default while preserving 100% of colors,
      * decorations, shadows, HoverEvent, ClickEvent, and Insertion.
      */
-    private fun sanitizeFontForTranslatedText(style: Style, translatedText: String): Style {
+    fun sanitizeFontForTranslatedText(style: Style, translatedText: String): Style {
         if (!FancyFontNormalizer.containsNonAsciiLetters(translatedText)) return style
         val fontId = extractFontId(style) ?: return style
         if (fontId == "minecraft:default" || fontId == "minecraft:uniform") return style

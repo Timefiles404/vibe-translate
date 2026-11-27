@@ -99,8 +99,9 @@ object TooltipTranslationHook {
                             for (offset in 0 until group.lineCount) {
                                 val srcComp = loreSlice[group.startIndex + offset]
                                 val baseStyle = primaryStyleOf(srcComp)
+                                val safeStyle = McComponentAstBridge.sanitizeFontForTranslatedText(baseStyle, splitLines[offset])
                                 modified[1 + group.startIndex + offset] =
-                                    Component.literal(splitLines[offset]).withStyle(baseStyle)
+                                    Component.literal(splitLines[offset]).withStyle(safeStyle)
                             }
                         }
                         continue

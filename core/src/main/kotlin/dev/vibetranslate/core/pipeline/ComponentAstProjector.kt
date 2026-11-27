@@ -82,7 +82,7 @@ object ComponentAstProjector {
                 is NodeContent.ImmutableAtom -> rawLeaves.add(RawLeaf(c, effective))
                 is NodeContent.Text -> {
                     if (c.value.isNotEmpty()) {
-                        rawLeaves.add(RawLeaf(c, effective))
+                        appendTextSplittingPuaRuns(c.value, effective, rawLeaves)
                     }
                 }
             }
@@ -318,5 +318,55 @@ object ComponentAstProjector {
 
     private fun isTranslatableChunk(text: String): Boolean {
         return FancyFontNormalizer.containsTranslatableLetter(text)
+    }
+
+    /**
+     * Splits a single text leaf around custom resource-pack PUA texture-font / negative-space runs
+     * (`U+E000..U+F8FF`, `U+C0000..U+10FFFF`) so custom bitmap icons and their kerning spacers stay
+     * 100% untouched as [NodeContent.ImmutableAtom] `FixedPiece`s with their original custom font,
+     * while surrounding human text enters clean `TranslatableSlot`s without confusing translators.
+     */
+    private fun <S> appendTextSplittingPuaRuns(
+        text: String,
+        effectiveStyle: S,
+        out: MutableList<RawLeaf<S>>,
+    ) {
+        var hasPua = false
+        var idx = 0
+        while (idx < text.length) {
+            val cp = text.codePointAt(idx)
+            if (isCustomTexturePua(cp)) {
+                hasPua = true
+                break
+            }
+            idx += Character.charCount(cp)
+        }
+        if (!hasPua || !isTranslatableChunk(text)) {
+            out.add(RawLeaf(NodeContent.Text(text), effectiveStyle))
+            return
+        }
+
+        val buf = StringBuilder()
+        var currentIsPua = isCustomTexturePua(text.codePointAt(0))
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val isPua = isCustomTexturePua(cp)
+            if (isPua != currentIsPua && buf.isNotEmpty()) {
+                out.add(RawLeaf(NodeContent.Text(buf.toString()), effectiveStyle))
+                buf.setLength(0)
+                currentIsPua = isPua
+            }
+            buf.appendCodePoint(cp)
+            i += charCount
+        }
+        if (buf.isNotEmpty()) {
+            out.add(RawLeaf(NodeContent.Text(buf.toString()), effectiveStyle))
+        }
+    }
+
+    private fun isCustomTexturePua(cp: Int): Boolean {
+        return cp in 0xE000..0xF8FF || cp in 0xC0000..0x10FFFF
     }
 }

@@ -90,4 +90,33 @@ class FancyFontNormalizerTest {
         assertTrue(FancyFontNormalizer.containsNonAsciiLetters("◆ 凝视：扭曲速率减半"))
         assertTrue(FancyFontNormalizer.containsNonAsciiLetters("メテオシャワー"))
     }
+
+    @Test
+    fun `ast projector splits custom PUA texture-font runs into untouched fixed pieces while translating prose`() {
+        val node = ComponentAstProjector.AstNode(
+            content = ComponentAstProjector.NodeContent.Text("\uE101\uF801\uE102 Tier 2 Relic"),
+            style = "custom_icon_font",
+        )
+        val projected = ComponentAstProjector.project(node, "default") { _, c -> c }
+        assertTrue(projected.hasTranslatableSlots)
+        assertEquals("⟦0⟧ Tier 2 Relic", projected.encodedText)
+
+        val rebuilt = ComponentAstProjector.reassemble(projected, "⟦0⟧ 二级文物")
+        val rendered = rebuilt.children.joinToString("") { child ->
+            when (val c = child.content) {
+                is ComponentAstProjector.NodeContent.Text -> c.value
+                is ComponentAstProjector.NodeContent.ImmutableAtom -> c.label
+            }
+        }
+        assertEquals("\uE101\uF801\uE102 二级文物", rendered)
+
+        // MultiLineCohesionPlanner must never flatten PUA icon rows into plain prose
+        val groups = MultiLineCohesionPlanner.planGroups(
+            listOf("\uE101\uE102 Tier 2 Relic", "All the signs here", "are showing garbled text."),
+        )
+        assertEquals(2, groups.size)
+        assertFalse(groups[0].isMultiLine)
+        assertTrue(groups[1].isMultiLine)
+        assertEquals("All the signs here are showing garbled text.", groups[1].mergedText)
+    }
 }

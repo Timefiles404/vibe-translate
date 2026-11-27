@@ -196,7 +196,8 @@ object WorldAndHudTranslationHook {
             val cohesiveSlice = sidebarCohesiveLineMap[rawKey]
             if (cohesiveSlice != null) {
                 val baseStyle = extractPrimaryStyle(original)
-                return Component.literal(cohesiveSlice).withStyle(baseStyle)
+                val safeStyle = McComponentAstBridge.sanitizeFontForTranslatedText(baseStyle, cohesiveSlice)
+                return Component.literal(cohesiveSlice).withStyle(safeStyle)
             }
         } catch (t: Throwable) {
             ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.ScoreboardCohesion", t)
@@ -279,6 +280,109 @@ object WorldAndHudTranslationHook {
             c is dev.vibetranslate.core.pipeline.ComponentAstProjector.NodeContent.Text && c.value.isNotBlank()
         }
         return first?.style ?: comp.style
+    }
+
+    /**
+     * Cohesive 4-line Sign / HangingSign block translator:
+     * Merges consecutive wrapped English prose lines across a sign into a single natural sentence
+     * via [MultiLineCohesionPlanner] (skipping custom PUA texture-font icon lines and multi-styled rows),
+     * re-splits smoothly back across the original lines, and guarantees custom-font CJK fallback!
+     */
+    fun translateSignBlock(signInvalidator: SignCacheInvalidator, rawLines: Array<Component>?): Array<Component>? {
+        if (rawLines.isNullOrEmpty()) return rawLines
+        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return rawLines
+
+        reentrancyGuard.set(true)
+        try {
+            val boundary = ClientSessionRuntime.activeDynamicBoundary()
+            val plainLines = rawLines.map { it.string }
+            val groups = MultiLineCohesionPlanner.planGroups(plainLines, maxGroupLines = 4)
+            var modified: Array<Component>? = null
+
+            for (group in groups) {
+                if (group.isMultiLine) {
+                    val anyServerAuthored = (group.startIndex..group.endIndexInclusive)
+                        .any { idx -> McComponentAstBridge.containsServerAuthoredText(rawLines[idx]) }
+                    val allSimpleUniform = (group.startIndex..group.endIndexInclusive)
+                        .all { idx -> hasUniformSingleStyle(rawLines[idx]) }
+
+                    if (allSimpleUniform && (!boundary.isDormant || anyServerAuthored)) {
+                        val res = ClientSessionRuntime.coordinator.resolveSyncOrEnqueue(
+                            boundary = boundary,
+                            rawText = group.mergedText,
+                            importance = TextImportance.STANDARD_UI,
+                            allowBoundaryProbing = anyServerAuthored,
+                            onTranslatedReady = {
+                                Minecraft.getInstance().execute {
+                                    signInvalidator.`vibetranslate$invalidateSignCache`()
+                                }
+                            },
+                        )
+                        if (res is TranslationCoordinator.SyncResolution.Hit) {
+                            val slices = MultiLineCohesionPlanner.splitTranslatedAcrossLines(
+                                translated = res.translated,
+                                lineWeights = group.lineWeights,
+                            )
+                            if (modified == null) modified = rawLines.copyOf()
+                            for (offset in 0 until group.lineCount) {
+                                val idx = group.startIndex + offset
+                                val baseStyle = extractPrimaryStyle(rawLines[idx])
+                                val safeStyle = McComponentAstBridge.sanitizeFontForTranslatedText(baseStyle, slices[offset])
+                                modified[idx] = Component.literal(slices[offset]).withStyle(safeStyle)
+                            }
+                        }
+                        continue
+                    }
+                }
+
+                // Single-line or custom-PUA-icon / multi-colored lossless AST fallback
+                for (offset in 0 until group.lineCount) {
+                    val idx = group.startIndex + offset
+                    val line = rawLines[idx]
+                    val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(line)
+                    if (boundary.isDormant && !isServerAuthored) continue
+
+                    val astRoot = McComponentAstBridge.toAstNode(line)
+                    val res = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
+                        boundary = boundary,
+                        rootNode = astRoot,
+                        emptyStyle = Style.EMPTY,
+                        mergeStyle = McComponentAstBridge::mergeStyles,
+                        gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
+                        importance = TextImportance.STANDARD_UI,
+                        allowBoundaryProbing = isServerAuthored,
+                        onAstReady = {
+                            Minecraft.getInstance().execute {
+                                signInvalidator.`vibetranslate$invalidateSignCache`()
+                            }
+                        },
+                    )
+                    if (res is TranslationCoordinator.SyncResolution.Hit) {
+                        if (modified == null) modified = rawLines.copyOf()
+                        modified[idx] = McComponentAstBridge.fromAstNode(res.translated).also { logE2eOnce("Sign", it) }
+                    }
+                }
+            }
+            return modified ?: rawLines
+        } catch (t: Throwable) {
+            ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.SignBlock", t)
+            return rawLines
+        } finally {
+            reentrancyGuard.set(false)
+        }
+    }
+
+    private fun hasUniformSingleStyle(comp: Component): Boolean {
+        val ast = McComponentAstBridge.toAstNode(comp)
+        val nonBlankChildren = ast.children.filter {
+            val c = it.content
+            c is dev.vibetranslate.core.pipeline.ComponentAstProjector.NodeContent.Text && c.value.isNotBlank()
+        }
+        val hasImmutable = ast.children.any { it.content is dev.vibetranslate.core.pipeline.ComponentAstProjector.NodeContent.ImmutableAtom }
+        if (hasImmutable) return false
+        if (nonBlankChildren.size <= 1) return true
+        val firstStyle = nonBlankChildren.first().style
+        return nonBlankChildren.all { it.style == firstStyle }
     }
 
     /**
