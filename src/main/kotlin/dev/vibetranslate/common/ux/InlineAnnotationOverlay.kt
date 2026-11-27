@@ -3,6 +3,7 @@ package dev.vibetranslate.common.ux
 import com.mojang.blaze3d.platform.InputConstants
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.hook.InboundChatHook
+import dev.vibetranslate.common.hook.WorldAndHudTranslationHook
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
 import dev.vibetranslate.core.glossary.AnnotationKind
 import dev.vibetranslate.core.glossary.ResolvedTerm
@@ -11,11 +12,18 @@ import dev.vibetranslate.core.ux.HighlightSource
 import dev.vibetranslate.core.ux.HighlightedSpan
 import dev.vibetranslate.core.ux.TermHighlightScanner
 import dev.vibetranslate.core.ux.WordBoundarySnapper
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.Font
 import net.minecraft.network.chat.Component
 import net.minecraft.util.FormattedCharSequence
+import net.minecraft.world.item.ItemStack
+//? if >=1.21.1 {
+import net.minecraft.core.component.DataComponents
+//?}
 
 /**
  * In-Place Alt-Inspect, Smart Word-Boundary Drag Selection & Crowdsourced Annotation Overlay.
@@ -55,6 +63,57 @@ object InlineAnnotationOverlay {
         val drawText: Boolean = true,
     )
 
+    /**
+     * Projected 2D screen coordinates of a 3D plane quadrilateral (TL, TR, BR, BL).
+     */
+    data class Quad2D(
+        val x0: Float,
+        val y0: Float,
+        val x1: Float,
+        val y1: Float,
+        val x2: Float,
+        val y2: Float,
+        val x3: Float,
+        val y3: Float,
+    ) {
+        fun interpolate(u: Float, v: Float): Pair<Float, Float> {
+            val topX = x0 + (x1 - x0) * u
+            val topY = y0 + (y1 - y0) * u
+            val botX = x3 + (x2 - x3) * u
+            val botY = y3 + (y2 - y3) * u
+            return (topX + (botX - topX) * v) to (topY + (botY - topY) * v)
+        }
+
+        fun subQuad(u1: Float, u2: Float): Quad2D {
+            val (tlX, tlY) = interpolate(u1, 0f)
+            val (trX, trY) = interpolate(u2, 0f)
+            val (brX, brY) = interpolate(u2, 1f)
+            val (blX, blY) = interpolate(u1, 1f)
+            return Quad2D(tlX, tlY, trX, trY, brX, brY, blX, blY)
+        }
+
+        fun center(): Pair<Int, Int> {
+            return ((x0 + x1 + x2 + x3) * 0.25f).roundToInt() to ((y0 + y1 + y2 + y3) * 0.25f).roundToInt()
+        }
+
+        fun boundingBox(): IntArray {
+            val minX = minOf(x0, x1, x2, x3).toInt()
+            val maxX = maxOf(x0, x1, x2, x3).toInt()
+            val minY = minOf(y0, y1, y2, y3).toInt()
+            val maxY = maxOf(y0, y1, y2, y3).toInt()
+            return intArrayOf(minX, minY, maxX, maxY)
+        }
+    }
+
+    /**
+     * True 3D perspective-projected text line overlaid directly onto an in-world Sign or Hologram
+     * without redrawing flat duplicate text boxes.
+     */
+    data class Perspective3dLineSpec(
+        val component: Component,
+        val quad: Quad2D,
+    )
+
     private data class RenderedTextLine(
         val plainText: String,
         val displayComponent: Component?,
@@ -67,6 +126,7 @@ object InlineAnnotationOverlay {
         val height: Int,
         val scale: Double,
         val highlights: List<HighlightedSpan>,
+        val perspectiveQuad: Quad2D? = null,
     )
 
     private data class StyledLineMetrics(
@@ -106,6 +166,7 @@ object InlineAnnotationOverlay {
         data object CyclePopoverKind : CardButtonAction
         data object SubmitPopover : CardButtonAction
         data object ClosePopover : CardButtonAction
+        data object ToggleEphemeralDrawer : CardButtonAction
     }
 
     private data class ClickableRect(
@@ -132,11 +193,17 @@ object InlineAnnotationOverlay {
     private var activeCardBounds: IntArray? = null // [x1, y1, x2, y2]
     private var activePopoverBounds: IntArray? = null // [x1, y1, x2, y2]
 
+    private const val FROZEN_TOOLTIP_HEADER = "ALT 锁定 · 拖选词条标注 / 点击高亮词查看"
+
     private var frozenTooltip: FrozenTooltipSnapshot? = null
-    private var lastLiveTooltipLines: List<Component> = emptyList()
-    private var lastLiveTooltipAnchorX: Int = 0
-    private var lastLiveTooltipAnchorY: Int = 0
-    private var lastLiveTooltipTimestampMs: Long = 0L
+    private var lastPreAltTooltipLines: List<Component> = emptyList()
+    private var lastPreAltStackRef: ItemStack? = null
+    private var lastPreAltAnchorX: Int = 0
+    private var lastPreAltAnchorY: Int = 0
+    private var lastPreAltTimestampMs: Long = 0L
+
+    private var ephemeralDrawerOpen: Boolean = false
+    private var ephemeralDrawerToggleRect: IntArray? = null
 
     private var statusToastText: String? = null
     private var statusToastExpireMs: Long = 0L
@@ -162,7 +229,10 @@ object InlineAnnotationOverlay {
         activeCardBounds = null
         activePopoverBounds = null
         frozenTooltip = null
-        lastLiveTooltipLines = emptyList()
+        lastPreAltTooltipLines = emptyList()
+        lastPreAltStackRef = null
+        ephemeralDrawerOpen = false
+        ephemeralDrawerToggleRect = null
     }
 
     // -------------------------------------------------------------------------
@@ -171,9 +241,13 @@ object InlineAnnotationOverlay {
 
     /**
      * Called at `AbstractContainerScreen#extractTooltip` / `renderTooltip` HEAD.
-     * Returns `true` when the tooltip is frozen and vanilla moving tooltip rendering should be cancelled.
+     *
+     * Protects against NBT/Component viewer mods (which hijack `Alt` to replace tooltips with
+     * `minecraft:attribute_modifiers` dumps) by caching the clean pre-Alt raw tooltip per `ItemStack`,
+     * and falling back to vanilla `hoverName` + `DataComponents.LORE` if a debug dump is detected.
      */
     fun onContainerTooltipFrame(
+        hoveredStack: ItemStack?,
         rawLines: List<Component>?,
         mouseX: Int,
         mouseY: Int,
@@ -182,12 +256,15 @@ object InlineAnnotationOverlay {
     ): Boolean {
         val altDown = PlatformInputBridge.isAltDown()
         val font = Minecraft.getInstance()?.font ?: return false
+        val now = System.currentTimeMillis()
 
-        if (!rawLines.isNullOrEmpty() && frozenTooltip == null) {
-            lastLiveTooltipLines = ArrayList(rawLines)
-            lastLiveTooltipAnchorX = mouseX
-            lastLiveTooltipAnchorY = mouseY
-            lastLiveTooltipTimestampMs = System.currentTimeMillis()
+        // Capture clean pre-Alt tooltip BEFORE any third-party NBT/Component mod intercepts Alt!
+        if (!altDown && !rawLines.isNullOrEmpty() && !looksLikeComponentOrNbtDump(rawLines)) {
+            lastPreAltTooltipLines = ArrayList(rawLines)
+            lastPreAltStackRef = hoveredStack
+            lastPreAltAnchorX = mouseX
+            lastPreAltAnchorY = mouseY
+            lastPreAltTimestampMs = now
         }
 
         val shouldStayFrozen = altDown || popover != null || pinnedCard != null || dragState != null
@@ -197,18 +274,55 @@ object InlineAnnotationOverlay {
         }
 
         if (frozenTooltip == null) {
-            val freshLines = when {
-                !rawLines.isNullOrEmpty() -> rawLines
-                System.currentTimeMillis() - lastLiveTooltipTimestampMs <= 400L && lastLiveTooltipLines.isNotEmpty() ->
-                    lastLiveTooltipLines
+            val preAltMatches = lastPreAltTooltipLines.isNotEmpty() &&
+                (
+                    (hoveredStack != null && lastPreAltStackRef === hoveredStack) ||
+                        (now - lastPreAltTimestampMs <= 800L)
+                    )
+
+            val cleanLines: List<Component> = when {
+                preAltMatches -> lastPreAltTooltipLines
+                !rawLines.isNullOrEmpty() && !looksLikeComponentOrNbtDump(rawLines) -> rawLines
+                hoveredStack != null && !hoveredStack.isEmpty -> extractCleanVanillaItemLines(hoveredStack)
+                lastPreAltTooltipLines.isNotEmpty() -> lastPreAltTooltipLines
                 else -> return false
             }
-            val ax = if (!rawLines.isNullOrEmpty()) mouseX else lastLiveTooltipAnchorX
-            val ay = if (!rawLines.isNullOrEmpty()) mouseY else lastLiveTooltipAnchorY
-            frozenTooltip = computeFrozenTooltipBox(freshLines, ax, ay, screenWidth, screenHeight, font)
+            if (cleanLines.isEmpty()) return false
+
+            val ax = if (preAltMatches) lastPreAltAnchorX else mouseX
+            val ay = if (preAltMatches) lastPreAltAnchorY else mouseY
+            frozenTooltip = computeFrozenTooltipBox(cleanLines, ax, ay, screenWidth, screenHeight, font)
         }
 
         return frozenTooltip != null
+    }
+
+    private fun looksLikeComponentOrNbtDump(lines: List<Component>): Boolean {
+        if (lines.size < 2) return false
+        var componentKeyLines = 0
+        for (line in lines) {
+            val s = line.string.trim()
+            if (s.startsWith("组件 (") || s.startsWith("Components (") || s.startsWith("NBT:")) {
+                return true
+            }
+            if (s.startsWith("minecraft:") && !s.contains(' ')) {
+                componentKeyLines++
+                if (componentKeyLines >= 2) return true
+            }
+        }
+        return false
+    }
+
+    private fun extractCleanVanillaItemLines(stack: ItemStack): List<Component> {
+        val out = ArrayList<Component>()
+        out.add(stack.hoverName)
+        //? if >=1.21.1 {
+        val lore = stack.get(DataComponents.LORE)
+        if (lore != null) {
+            out.addAll(lore.lines())
+        }
+        //?}
+        return out
     }
 
     private fun computeFrozenTooltipBox(
@@ -219,7 +333,7 @@ object InlineAnnotationOverlay {
         screenHeight: Int,
         font: Font,
     ): FrozenTooltipSnapshot {
-        var maxLineW = 80
+        var maxLineW = font.width(FROZEN_TOOLTIP_HEADER) + 2
         for (line in lines) {
             val w = font.width(line)
             if (w > maxLineW) maxLineW = w
@@ -337,63 +451,242 @@ object InlineAnnotationOverlay {
         painter: OverlayPainter,
     ) {
         val altDown = PlatformInputBridge.isAltDown()
-        if (!altDown && !isKeepOriginalPeekActive()) {
+        val mc = Minecraft.getInstance() ?: return
+        val font = mc.font ?: return
+        val ephemeralEntries = WorldAndHudTranslationHook.snapshotRecentEphemeralEntries(maxItems = 10)
+
+        // Subtle clickable pill at top-right of ChatScreen for annotating ephemeral Titles, Subtitles, BossBars, ActionBars & Scoreboard
+        ephemeralDrawerToggleRect = null
+        if (ephemeralEntries.isNotEmpty()) {
+            val pillLabel = if (ephemeralDrawerOpen) {
+                "✦ 收起近期标题/HUD"
+            } else {
+                "✦ 标注近期标题/HUD (${ephemeralEntries.size})"
+            }
+            val pillComp = Component.literal(pillLabel).withStyle(ChatFormatting.AQUA)
+            val pw = font.width(pillComp) + 10
+            val px2 = screenWidth - 6
+            val px1 = (px2 - pw).coerceAtLeast(6)
+            val py1 = 6
+            val py2 = 18
+            val hovered = mouseX in px1..px2 && mouseY in py1..py2
+            painter.fillRect(px1, py1, px2, py2, if (hovered || ephemeralDrawerOpen) 0xE6152942.toInt() else 0xC80F172A.toInt())
+            drawBorderOnly(painter, px1, py1, px2, py2, if (hovered || ephemeralDrawerOpen) 0xEE5CE1FF.toInt() else 0x8838E8C6.toInt())
+            painter.drawText(font, pillComp, px1 + 5, py1 + 2, 0xFF8BE9FD.toInt())
+            ephemeralDrawerToggleRect = intArrayOf(px1, py1, px2, py2)
+        } else {
+            ephemeralDrawerOpen = false
+        }
+
+        if (!altDown && !isKeepOriginalPeekActive() && !ephemeralDrawerOpen) {
             activeSurfaceLines = emptyList()
             clickableRects = emptyList()
             renderToastIfActive(painter, screenWidth, screenHeight)
             return
         }
 
+        val chatBridge = InboundChatHook.resolveChatBridge(mc)
+        val boundary = ClientSessionRuntime.activeDynamicBoundary()
+        val targetLang = ClientSessionRuntime.profiler.preferredLanguage()
+        val builtLines = ArrayList<RenderedTextLine>()
+
+        // 1. Visible Chat lines (active when holding Alt or interacting with chat popover/card)
+        if ((altDown || isKeepOriginalPeekActive()) && chatBridge != null) {
+            val trimmed = chatBridge.`vibetranslate$getTrimmedMessages`()
+            val scrollPos = chatBridge.`vibetranslate$getChatScrollbarPos`().coerceAtLeast(0)
+            val scale = chatBridge.`vibetranslate$getChatScale`().coerceIn(0.1, 1.0)
+            val lineHeight = chatBridge.`vibetranslate$getChatLineHeight`().coerceAtLeast(8)
+            val linesPerPage = chatBridge.`vibetranslate$getChatLinesPerPage`().coerceIn(1, 32)
+            val baseY = screenHeight - 40
+            val leftX = 4
+
+            val visibleCount = minOf(linesPerPage, (trimmed.size - scrollPos).coerceAtLeast(0))
+            for (i in 0 until visibleCount) {
+                val msgLine = trimmed[i + scrollPos]
+                val metrics = measureStyledLine(msgLine.content(), font)
+                if (metrics.plainText.isBlank()) continue
+                val yTop = (baseY - (i + 1) * lineHeight * scale).toInt()
+                val yBot = (baseY - i * lineHeight * scale).toInt()
+                val spans = TermHighlightScanner.scanLine(metrics.plainText, boundary.crowdsourced, targetLang)
+                val rLine = RenderedTextLine(
+                    plainText = metrics.plainText,
+                    displayComponent = null,
+                    charLeftX = metrics.charLeftX,
+                    charRightX = metrics.charRightX,
+                    minVisualX = metrics.minVisualX,
+                    maxVisualX = metrics.maxVisualX,
+                    x = leftX,
+                    y = yTop,
+                    height = (yBot - yTop).coerceAtLeast(8),
+                    scale = scale,
+                    highlights = spans,
+                )
+                builtLines.add(rLine)
+                drawLineHighlightOutlines(painter, rLine, mouseX, mouseY)
+            }
+
+            // Subtle Alt-Inspect micro hint pill near top-left of chat area
+            val hintText = Component.literal("ALT 划词标注中 · 拖拽框选词语 / 点击高亮词查看投票").withStyle(ChatFormatting.AQUA)
+            val hintW = font.width(hintText) + 10
+            val hintY = (baseY - (visibleCount.coerceAtLeast(1) * lineHeight * scale).toInt() - 16).coerceAtLeast(6)
+            painter.fillRect(leftX, hintY, leftX + hintW, hintY + 12, 0xCC111827.toInt())
+            drawBorderOnly(painter, leftX, hintY, leftX + hintW, hintY + 12, 0x9938E8C6.toInt())
+            painter.drawText(font, hintText, leftX + 5, hintY + 2, 0xFF8BE9FD.toInt())
+        }
+
+        // 2. Recent Ephemeral HUD / Title / Subtitle / BossBar / ActionBar / Scoreboard Mini-Drawer (top-right)
+        if (ephemeralDrawerOpen && ephemeralEntries.isNotEmpty()) {
+            val drawerW = 236
+            val drawerH = 18 + ephemeralEntries.size * 12 + 6
+            val dx = (screenWidth - drawerW - 6).coerceAtLeast(6)
+            val dy = 22
+            painter.fillRect(dx, dy, dx + drawerW, dy + drawerH, 0xEB0E1525.toInt())
+            drawBorderOnly(painter, dx, dy, dx + drawerW, dy + drawerH, 0xBB38E8C6.toInt())
+            painter.fillRect(dx + 1, dy + 1, dx + drawerW - 1, dy + 14, 0x441B3A4B)
+            painter.drawText(
+                font,
+                Component.literal("近期标题/副标题/Boss/记分板 · 拖选即可标注").withStyle(ChatFormatting.AQUA),
+                dx + 5,
+                dy + 3,
+                0xFF7CE8FF.toInt(),
+            )
+
+            var rowY = dy + 18
+            for (entry in ephemeralEntries) {
+                val tagComp = Component.literal("[${entry.tag}] ").withStyle(ChatFormatting.GRAY)
+                val tagW = font.width(tagComp)
+                painter.drawText(font, tagComp, dx + 5, rowY, 0xFF94A3B8.toInt())
+
+                val textX = dx + 5 + tagW
+                val maxTextW = (drawerW - 10 - tagW).coerceAtLeast(40)
+                val clippedPlain = trimEndToFit(font, entry.rawComponent.string, maxTextW)
+                val rowComp = Component.literal(clippedPlain).withStyle(entry.rawComponent.style)
+                val metrics = measureStyledLine(rowComp.visualOrderText, font)
+                val spans = TermHighlightScanner.scanLine(metrics.plainText, boundary.crowdsourced, targetLang)
+                val rLine = RenderedTextLine(
+                    plainText = metrics.plainText,
+                    displayComponent = rowComp,
+                    charLeftX = metrics.charLeftX,
+                    charRightX = metrics.charRightX,
+                    minVisualX = metrics.minVisualX,
+                    maxVisualX = metrics.maxVisualX,
+                    x = textX,
+                    y = rowY,
+                    height = 10,
+                    scale = 1.0,
+                    highlights = spans,
+                )
+                builtLines.add(rLine)
+                drawLineHighlightOutlines(painter, rLine, mouseX, mouseY)
+                painter.drawText(font, rowComp, textX, rowY, 0xFFFFFFFF.toInt())
+                rowY += 12
+            }
+        }
+
+        activeSurfaceLines = builtLines
+        renderSharedInteractiveLayers(painter, font, screenWidth, screenHeight, mouseX, mouseY)
+        renderToastIfActive(painter, screenWidth, screenHeight)
+    }
+
+    /**
+     * Renders TRUE 3D PERSPECTIVE quadrilateral word-selection & highlight overlays directly
+     * on top of in-world 3D Signs and 3D Holograms — ZERO duplicate flat text boxes!
+     */
+    fun renderPerspective3dOverlay(
+        specs: List<Perspective3dLineSpec>,
+        screenWidth: Int,
+        screenHeight: Int,
+        mouseX: Int,
+        mouseY: Int,
+        painter: OverlayPainter,
+    ) {
         val mc = Minecraft.getInstance() ?: return
         val font = mc.font ?: return
-        val chatBridge = InboundChatHook.resolveChatBridge(mc) ?: return
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
         val targetLang = ClientSessionRuntime.profiler.preferredLanguage()
 
-        val trimmed = chatBridge.`vibetranslate$getTrimmedMessages`()
-        val scrollPos = chatBridge.`vibetranslate$getChatScrollbarPos`().coerceAtLeast(0)
-        val scale = chatBridge.`vibetranslate$getChatScale`().coerceIn(0.1, 1.0)
-        val lineHeight = chatBridge.`vibetranslate$getChatLineHeight`().coerceAtLeast(8)
-        val linesPerPage = chatBridge.`vibetranslate$getChatLinesPerPage`().coerceIn(1, 32)
-        val baseY = screenHeight - 40
-        val leftX = 4
+        val builtLines = ArrayList<RenderedTextLine>(specs.size)
+        var hoverMicroLensText: String? = null
 
-        val builtLines = ArrayList<RenderedTextLine>()
-        val visibleCount = minOf(linesPerPage, (trimmed.size - scrollPos).coerceAtLeast(0))
-        for (i in 0 until visibleCount) {
-            val msgLine = trimmed[i + scrollPos]
-            val metrics = measureStyledLine(msgLine.content(), font)
+        for (spec in specs) {
+            val metrics = measureStyledLine(spec.component.visualOrderText, font)
             if (metrics.plainText.isBlank()) continue
-            val yTop = (baseY - (i + 1) * lineHeight * scale).toInt()
-            val yBot = (baseY - i * lineHeight * scale).toInt()
             val spans = TermHighlightScanner.scanLine(metrics.plainText, boundary.crowdsourced, targetLang)
+            val bbox = spec.quad.boundingBox()
             val rLine = RenderedTextLine(
                 plainText = metrics.plainText,
-                displayComponent = null,
+                displayComponent = spec.component,
                 charLeftX = metrics.charLeftX,
                 charRightX = metrics.charRightX,
                 minVisualX = metrics.minVisualX,
                 maxVisualX = metrics.maxVisualX,
-                x = leftX,
-                y = yTop,
-                height = (yBot - yTop).coerceAtLeast(8),
-                scale = scale,
+                x = bbox[0],
+                y = bbox[1],
+                height = (bbox[3] - bbox[1]).coerceAtLeast(8),
+                scale = 1.0,
                 highlights = spans,
+                perspectiveQuad = spec.quad,
             )
             builtLines.add(rLine)
-            drawLineHighlightOutlines(painter, rLine, mouseX, mouseY)
+
+            // Draw ultra-subtle 3D wireframe guide around each selectable 3D text line
+            val lineHovered = dragState == null && popover == null && pointInQuadU(spec.quad, mouseX.toFloat(), mouseY.toFloat()) != null
+            drawQuadOutline(
+                painter = painter,
+                q = spec.quad,
+                argb = if (lineHovered) 0xAA7CE8FF.toInt() else 0x4438E8C6,
+            )
+            if (lineHovered) {
+                hoverMicroLensText = metrics.plainText.trim()
+            }
+
+            // Draw true 3D perspective highlight outlines around annotated / built-in glossary words
+            val totalW = (metrics.maxVisualX - metrics.minVisualX).coerceAtLeast(1.0f)
+            for (span in spans) {
+                val (u1, u2) = spanFractionRange(rLine, span.startIndex, span.endIndexExclusive, totalW)
+                val sub = spec.quad.subQuad(u1, u2)
+                val spanHover = dragState == null && popover == null && pointInQuadU(sub, mouseX.toFloat(), mouseY.toFloat()) != null
+                val rgb = highlightColorRgb(span.source)
+                drawQuadOutline(
+                    painter = painter,
+                    q = sub,
+                    argb = ((if (spanHover) 0xFF else 0xD8) shl 24) or rgb,
+                )
+                if (spanHover) {
+                    hoverMicroLensText = "${span.canonicalTerm} → ${span.activeTranslation}"
+                }
+            }
         }
         activeSurfaceLines = builtLines
 
-        // Subtle Alt-Inspect micro hint pill near top-left of chat area
-        val hintText = Component.literal("ALT 划词标注中 · 拖拽框选词语 / 点击高亮词查看投票").withStyle(ChatFormatting.AQUA)
-        val hintW = font.width(hintText) + 10
-        val hintY = (baseY - (visibleCount.coerceAtLeast(1) * lineHeight * scale).toInt() - 16).coerceAtLeast(6)
-        painter.fillRect(leftX, hintY, leftX + hintW, hintY + 12, 0xCC111827.toInt())
-        drawBorderOnly(painter, leftX, hintY, leftX + hintW, hintY + 12, 0x9938E8C6.toInt())
-        painter.drawText(font, hintText, leftX + 5, hintY + 2, 0xFF8BE9FD.toInt())
+        // Draw active 3D drag selection quad & micro-lens preview near cursor
+        val activeDrag = dragState
+        if (activeDrag != null) {
+            val line = activeSurfaceLines.getOrNull(activeDrag.lineIndex)
+            val snapped = activeDrag.snapped
+            val quad = line?.perspectiveQuad
+            if (line != null && snapped != null && quad != null) {
+                val totalW = (line.maxVisualX - line.minVisualX).coerceAtLeast(1.0f)
+                val (u1, u2) = spanFractionRange(line, snapped.startIndex, snapped.endIndexExclusive, totalW)
+                drawQuadOutline(painter, quad.subQuad(u1, u2), 0xFF5CE1FF.toInt())
+                hoverMicroLensText = "选中「${snapped.selectedText}」"
+            }
+        }
 
         renderSharedInteractiveLayers(painter, font, screenWidth, screenHeight, mouseX, mouseY)
+
+        // Subtle magnifying micro-lens pill near cursor when hovering/dragging small distant 3D signs
+        if (hoverMicroLensText != null && popover == null && pinnedCard == null) {
+            val clipped = trimEndToFit(font, hoverMicroLensText, 240)
+            val lensComp = Component.literal(clipped).withStyle(ChatFormatting.WHITE)
+            val lw = font.width(lensComp) + 10
+            val lx = (mouseX + 12).coerceIn(6, (screenWidth - lw - 6).coerceAtLeast(6))
+            val ly = (mouseY - 18).coerceIn(20, (screenHeight - 18).coerceAtLeast(20))
+            painter.fillRect(lx, ly, lx + lw, ly + 13, 0xDF0D1321.toInt())
+            drawBorderOnly(painter, lx, ly, lx + lw, ly + 13, 0xBB5CE1FF.toInt())
+            painter.drawText(font, lensComp, lx + 5, ly + 3, 0xFFE0F2FE.toInt())
+        }
+
         renderToastIfActive(painter, screenWidth, screenHeight)
     }
 
@@ -463,8 +756,14 @@ object InlineAnnotationOverlay {
         val mx = mouseX.toInt()
         val my = mouseY.toInt()
 
-        // 1. Check clickable buttons inside open popover or inspect card first
+        // 1. Check clickable buttons inside open popover, inspect card, or ephemeral HUD toggle pill
         if (button == 0) {
+            ephemeralDrawerToggleRect?.let { r ->
+                if (mx in r[0]..r[2] && my in r[1]..r[3]) {
+                    ephemeralDrawerOpen = !ephemeralDrawerOpen
+                    return true
+                }
+            }
             for (rect in clickableRects) {
                 if (mx in rect.x1..rect.x2 && my in rect.y1..rect.y2) {
                     executeCardAction(rect.action)
@@ -496,13 +795,13 @@ object InlineAnnotationOverlay {
             return true
         }
 
-        if (!PlatformInputBridge.isAltDown() && frozenTooltip == null) {
+        if (!PlatformInputBridge.isAltDown() && frozenTooltip == null && !ephemeralDrawerOpen && activeSurfaceLines.none { it.perspectiveQuad != null }) {
             return false
         }
 
         if (button != 0) return false
 
-        // 4. Hit-test active lines: start smart word-boundary drag (or pin clicked highlight on release)
+        // 4. Hit-test active lines (both 2D and 3D perspective quads): start smart word-boundary drag
         val hit = hitTestLineAndChar(mx, my)
         if (hit != null) {
             pinnedCard = null
@@ -531,7 +830,7 @@ object InlineAnnotationOverlay {
         if (button != 0) return false
         val line = activeSurfaceLines.getOrNull(current.lineIndex) ?: return false
 
-        val charIdx = pixelXToCharIndex(line, mouseX.toInt())
+        val charIdx = pixelPointToCharIndex(line, mouseX.toInt(), mouseY.toInt())
         val snapped = WordBoundarySnapper.snapDragSelection(line.plainText, current.anchorCharIndex, charIdx)
         dragState = current.copy(currentCharIndex = charIdx, snapped = snapped)
         return true
@@ -546,27 +845,27 @@ object InlineAnnotationOverlay {
         val mx = mouseX.toInt()
         val my = mouseY.toInt()
 
-        val wasSimpleClick = kotlin.math.abs(finished.currentCharIndex - finished.anchorCharIndex) <= 1
+        val wasSimpleClick = abs(finished.currentCharIndex - finished.anchorCharIndex) <= 1
         if (wasSimpleClick) {
             // Single click on a highlighted term -> open its inspect & voting card!
             val clickedHighlight = findHighlightAtChar(line, finished.anchorCharIndex)
             if (clickedHighlight != null) {
-                val (hx1, _) = spanPixelRange(line, clickedHighlight.startIndex, clickedHighlight.endIndexExclusive)
+                val (ax, ay) = anchorForSpan(line, clickedHighlight.startIndex, clickedHighlight.endIndexExclusive, mx, my)
                 pinnedCard = PinnedInspectCardState(
                     span = clickedHighlight,
-                    anchorX = hx1,
-                    anchorY = line.y,
+                    anchorX = ax,
+                    anchorY = ay,
                 )
                 return true
             }
         }
 
         val snapped = finished.snapped ?: return true
-        val (sx1, _) = spanPixelRange(line, snapped.startIndex, snapped.endIndexExclusive)
+        val (ax, ay) = anchorForSpan(line, snapped.startIndex, snapped.endIndexExclusive, mx, my)
         openInlinePopover(
             term = snapped.selectedText,
-            anchorX = sx1.coerceAtLeast(mx - 20),
-            anchorY = line.y.coerceAtMost(my),
+            anchorX = ax,
+            anchorY = ay,
         )
         return true
     }
@@ -614,6 +913,10 @@ object InlineAnnotationOverlay {
             activeCardBounds = null
             return true
         }
+        if (ephemeralDrawerOpen && keyCode == InputConstants.KEY_ESCAPE) {
+            ephemeralDrawerOpen = false
+            return true
+        }
         return false
     }
 
@@ -644,12 +947,12 @@ object InlineAnnotationOverlay {
         activeCardBounds = null
         activePopoverBounds = null
 
-        // 1. Active Drag Selection glowing outline border
+        // 1. Active Drag Selection glowing outline border (2D lines; 3D quads are rendered in renderPerspective3dOverlay)
         val activeDrag = dragState
         if (activeDrag != null) {
             val line = activeSurfaceLines.getOrNull(activeDrag.lineIndex)
             val snapped = activeDrag.snapped
-            if (line != null && snapped != null) {
+            if (line != null && snapped != null && line.perspectiveQuad == null) {
                 val (sx1, sx2) = spanPixelRange(line, snapped.startIndex, snapped.endIndexExclusive)
                 drawGlowOutline(
                     painter = painter,
@@ -972,6 +1275,9 @@ object InlineAnnotationOverlay {
                 popover = null
                 activePopoverBounds = null
             }
+            CardButtonAction.ToggleEphemeralDrawer -> {
+                ephemeralDrawerOpen = !ephemeralDrawerOpen
+            }
         }
     }
 
@@ -1162,14 +1468,144 @@ object InlineAnnotationOverlay {
     private fun hitTestLineAndChar(mouseX: Int, mouseY: Int): Pair<Int, Int>? {
         for (idx in activeSurfaceLines.indices) {
             val line = activeSurfaceLines[idx]
-            val minPx = line.x + (line.minVisualX * line.scale).toInt() - 2
-            val maxPx = line.x + (line.maxVisualX * line.scale).toInt() + 4
-            if (mouseY in (line.y - 1)..(line.y + line.height) && mouseX in minPx..maxPx) {
-                val charIdx = pixelXToCharIndex(line, mouseX)
-                return idx to charIdx
+            val quad = line.perspectiveQuad
+            if (quad != null) {
+                val u = pointInQuadU(quad, mouseX.toFloat(), mouseY.toFloat())
+                if (u != null) {
+                    val charIdx = fractionUToCharIndex(line, u)
+                    return idx to charIdx
+                }
+            } else {
+                val minPx = line.x + (line.minVisualX * line.scale).toInt() - 2
+                val maxPx = line.x + (line.maxVisualX * line.scale).toInt() + 4
+                if (mouseY in (line.y - 1)..(line.y + line.height) && mouseX in minPx..maxPx) {
+                    val charIdx = pixelXToCharIndex(line, mouseX)
+                    return idx to charIdx
+                }
             }
         }
         return null
+    }
+
+    private fun pixelPointToCharIndex(line: RenderedTextLine, mouseX: Int, mouseY: Int): Int {
+        val quad = line.perspectiveQuad ?: return pixelXToCharIndex(line, mouseX)
+        val u = projectPointOntoQuadU(quad, mouseX.toFloat(), mouseY.toFloat())
+        return fractionUToCharIndex(line, u)
+    }
+
+    private fun fractionUToCharIndex(line: RenderedTextLine, u: Float): Int {
+        val len = line.charLeftX.size
+        if (len == 0) return 0
+        val totalW = (line.maxVisualX - line.minVisualX).coerceAtLeast(1.0f)
+        val relX = line.minVisualX + u.coerceIn(0f, 1f) * totalW
+        for (i in 0 until len) {
+            val l = line.charLeftX[i]
+            val r = line.charRightX[i]
+            if (r > l && relX >= l && relX <= r) return i
+        }
+        var bestIdx = 0
+        var bestDist = Float.POSITIVE_INFINITY
+        for (i in 0 until len) {
+            val l = line.charLeftX[i]
+            val r = line.charRightX[i]
+            if (r <= l) continue
+            val dist = abs(relX - (l + r) * 0.5f)
+            if (dist < bestDist) {
+                bestDist = dist
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    private fun spanFractionRange(line: RenderedTextLine, startIdx: Int, endIdx: Int, totalW: Float): Pair<Float, Float> {
+        val len = line.charLeftX.size
+        if (len == 0) return 0f to 1f
+        val safeStart = startIdx.coerceIn(0, len - 1)
+        val safeEnd = endIdx.coerceIn(safeStart + 1, len)
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        for (i in safeStart until safeEnd) {
+            val l = line.charLeftX[i]
+            val r = line.charRightX[i]
+            if (r > l) {
+                if (l < minX) minX = l
+                if (r > maxX) maxX = r
+            }
+        }
+        if (!minX.isFinite() || !maxX.isFinite()) return 0f to 1f
+        val u1 = ((minX - line.minVisualX) / totalW).coerceIn(0f, 1f)
+        val u2 = ((maxX - line.minVisualX) / totalW).coerceIn(u1, 1f)
+        return u1 to u2
+    }
+
+    private fun anchorForSpan(line: RenderedTextLine, startIdx: Int, endIdx: Int, fallbackX: Int, fallbackY: Int): Pair<Int, Int> {
+        val quad = line.perspectiveQuad
+        if (quad != null) {
+            val totalW = (line.maxVisualX - line.minVisualX).coerceAtLeast(1.0f)
+            val (u1, u2) = spanFractionRange(line, startIdx, endIdx, totalW)
+            return quad.subQuad(u1, u2).center()
+        }
+        val (sx1, _) = spanPixelRange(line, startIdx, endIdx)
+        return sx1.coerceAtLeast(fallbackX - 20) to line.y.coerceAtMost(fallbackY)
+    }
+
+    private fun pointInQuadU(q: Quad2D, px: Float, py: Float): Float? {
+        // Test point against two triangles (0,1,2) and (0,2,3) with a slight 2px forgiveness margin
+        val bbox = q.boundingBox()
+        if (px < bbox[0] - 2 || px > bbox[2] + 2 || py < bbox[1] - 2 || py > bbox[3] + 2) return null
+        val inside = pointInTriangle(px, py, q.x0, q.y0, q.x1, q.y1, q.x2, q.y2) ||
+            pointInTriangle(px, py, q.x0, q.y0, q.x2, q.y2, q.x3, q.y3)
+        if (!inside) return null
+        return projectPointOntoQuadU(q, px, py)
+    }
+
+    private fun projectPointOntoQuadU(q: Quad2D, px: Float, py: Float): Float {
+        val midLeftX = (q.x0 + q.x3) * 0.5f
+        val midLeftY = (q.y0 + q.y3) * 0.5f
+        val midRightX = (q.x1 + q.x2) * 0.5f
+        val midRightY = (q.y1 + q.y2) * 0.5f
+        val dx = midRightX - midLeftX
+        val dy = midRightY - midLeftY
+        val lenSq = dx * dx + dy * dy
+        if (lenSq < 1e-4f) return 0f
+        return (((px - midLeftX) * dx + (py - midLeftY) * dy) / lenSq).coerceIn(0f, 1f)
+    }
+
+    private fun pointInTriangle(
+        px: Float,
+        py: Float,
+        ax: Float,
+        ay: Float,
+        bx: Float,
+        by: Float,
+        cx: Float,
+        cy: Float,
+    ): Boolean {
+        val d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by)
+        val d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy)
+        val d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay)
+        val hasNeg = (d1 < -1.5f) || (d2 < -1.5f) || (d3 < -1.5f)
+        val hasPos = (d1 > 1.5f) || (d2 > 1.5f) || (d3 > 1.5f)
+        return !(hasNeg && hasPos)
+    }
+
+    private fun drawQuadOutline(painter: OverlayPainter, q: Quad2D, argb: Int) {
+        drawLineSegment(painter, q.x0, q.y0, q.x1, q.y1, argb)
+        drawLineSegment(painter, q.x1, q.y1, q.x2, q.y2, argb)
+        drawLineSegment(painter, q.x2, q.y2, q.x3, q.y3, argb)
+        drawLineSegment(painter, q.x3, q.y3, q.x0, q.y0, argb)
+    }
+
+    private fun drawLineSegment(painter: OverlayPainter, x0: Float, y0: Float, x1: Float, y1: Float, argb: Int) {
+        val dist = hypot((x1 - x0).toDouble(), (y1 - y0).toDouble())
+        val steps = dist.roundToInt().coerceIn(1, 512)
+        for (i in 0..steps) {
+            val t = i.toFloat() / steps.toFloat()
+            val px = (x0 + (x1 - x0) * t).roundToInt()
+            val py = (y0 + (y1 - y0) * t).roundToInt()
+            painter.fillRect(px, py, px + 1, py + 1, argb)
+        }
     }
 
     private fun pixelXToCharIndex(line: RenderedTextLine, mouseX: Int): Int {

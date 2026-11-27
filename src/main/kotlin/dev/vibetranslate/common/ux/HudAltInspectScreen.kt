@@ -5,6 +5,8 @@ import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.hook.InboundChatHook
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook
 import dev.vibetranslate.core.pipeline.FancyFontNormalizer
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.tan
 import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
@@ -13,6 +15,7 @@ import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.level.block.entity.SignBlockEntity
+import net.minecraft.world.level.block.state.properties.BlockStateProperties
 import org.joml.Quaternionf
 import org.joml.Vector3f
 //? if >=26.2 {
@@ -28,13 +31,13 @@ import net.minecraft.client.input.MouseButtonEvent
 //?}
 
 /**
- * Crosshair / In-World Double-Tap `Alt` (Hold 2nd) Client-Only 3D Text Inspect Controller.
+ * Crosshair / In-World Double-Tap `Alt` (Hold 2nd) Client-Only 3D Perspective Text Inspect Controller.
  *
  * - Single-hold `Alt`: pure 0ms original-text peek without interrupting movement or camera!
  * - Double-Tap `Alt` (tap `Alt` once, then press & hold `Alt` a second time within 420ms):
- *   opens the 100% transparent, non-pausing [HudAltInspectScreen] dedicated exclusively to
- *   **3D in-world text** (Holograms, ArmorStand Nametags, `Display.TextDisplay`, and 3D Signs).
- *   Never duplicates or obstructs 2D HUD elements (BossBar, ActionBar, Hotbar, Title, Chat).
+ *   opens the 100% transparent, non-pausing [HudAltInspectScreen] which projects true 3D perspective
+ *   word-selection quads directly onto live in-world 3D Signs and 3D Holograms — with ZERO flat
+ *   duplicate text boxes and ZERO 2D HUD obstruction!
  */
 object HudAltInspectController {
 
@@ -127,16 +130,15 @@ object HudAltInspectController {
 }
 
 /**
- * 100% transparent, non-pausing Crosshair Double-Tap `Alt` 3D Text Inspection Screen.
+ * 100% transparent, non-pausing Crosshair Double-Tap `Alt` 3D Perspective Inspection Screen.
  *
- * Exclusively projects and freezes **in-world 3D text** (3D Signs / Hanging Signs, ArmorStand Holograms,
- * Named Non-Player Entities, and `Display.TextDisplay` entities) onto their exact 2D screen coordinates
- * so players can drag-select or click words to annotate/vote — leaving 2D HUD bars (BossBar, ActionBar,
- * Hotbar, Title) completely untouched and unobstructed!
+ * Computes the exact 3D world-space plane corners for every visible 3D Sign (wall/standing/hanging,
+ * front & back face aware) and 3D Hologram / ArmorStand Nametag / `Display.TextDisplay` billboard,
+ * projecting true perspective quadrilaterals directly over the live 3D text with zero flat duplication!
  */
-class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 自由划词")) {
+class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立体划词")) {
 
-    private var frozenSpecs: List<InlineAnnotationOverlay.FrozenHudLineSpec> = emptyList()
+    private var perspectiveSpecs: List<InlineAnnotationOverlay.Perspective3dLineSpec> = emptyList()
     private var capturedObjectCount: Int = 0
     private var snapshotCaptured: Boolean = false
 
@@ -146,7 +148,7 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 自�
         super.init()
         if (!snapshotCaptured) {
             snapshotCaptured = true
-            frozenSpecs = captureProjected3dWorldSpecs()
+            perspectiveSpecs = captureProjected3dQuads()
         }
     }
 
@@ -309,13 +311,12 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 自�
     ) {
         val font = Minecraft.getInstance()?.font ?: return
 
-        // Minimal unobtrusive top pill (zero border clutter, zero 2D HUD obstruction)
         val countHint = if (capturedObjectCount == 0) {
-            "当前视野内未发现 3D 悬浮字或告示牌"
+            "视野内未发现 3D 悬浮字或告示牌"
         } else {
-            "捕获 $capturedObjectCount 处 3D 悬浮字/告示牌"
+            "已贴合 $capturedObjectCount 处 3D 悬浮字/告示牌"
         }
-        val banner = Component.literal("✦ 3D 划词标注 · $countHint · 拖选标注 / 点击高亮词 · 松开 Alt 或 Esc 返回")
+        val banner = Component.literal("✦ 3D 贴合划词 · $countHint · 直接在告示牌/悬浮字上拖选标注 · 松开 Alt 或 Esc 返回")
             .withStyle(ChatFormatting.AQUA)
         val bw = font.width(banner) + 14
         val bx = ((this.width - bw) / 2).coerceAtLeast(4)
@@ -323,8 +324,8 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 自�
         painter.fillRect(bx, 4, bx + bw, 5, 0xCC38E8C6.toInt())
         painter.drawText(font, banner, bx + 7, 6, 0xFF7CE8FF.toInt())
 
-        InlineAnnotationOverlay.renderFrozenHudOverlay(
-            specs = frozenSpecs,
+        InlineAnnotationOverlay.renderPerspective3dOverlay(
+            specs = perspectiveSpecs,
             screenWidth = this.width,
             screenHeight = this.height,
             mouseX = mouseX,
@@ -333,14 +334,7 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 自�
         )
     }
 
-    private data class Projected3dBlock(
-        val lines: List<Component>,
-        val anchorX: Int,
-        val anchorY: Int,
-        val distSq: Double,
-    )
-
-    private fun captureProjected3dWorldSpecs(): List<InlineAnnotationOverlay.FrozenHudLineSpec> {
+    private fun captureProjected3dQuads(): List<InlineAnnotationOverlay.Perspective3dLineSpec> {
         val mc = Minecraft.getInstance() ?: return emptyList()
         val font = mc.font ?: return emptyList()
         val level = mc.level ?: return emptyList()
@@ -357,37 +351,65 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 自�
         //? if <=1.21.4 {
         /*val camPos = camera.position
         *///?}
-        val invRot = Quaternionf(camera.rotation()).conjugate()
+        val camRot = Quaternionf(camera.rotation())
+        val invRot = Quaternionf(camRot).conjugate()
         val fovDeg = (mc.options?.fov()?.get() ?: 70).toDouble().coerceIn(30.0, 120.0)
         val halfTanY = tan(Math.toRadians(fovDeg * 0.5))
         val aspect = this.width.toDouble() / this.height.coerceAtLeast(1).toDouble()
         val halfTanX = halfTanY * aspect
 
-        fun projectWorldPoint(wx: Double, wy: Double, wz: Double, maxDistSq: Double): Triple<Int, Int, Double>? {
-            val dx = wx - camPos.x
-            val dy = wy - camPos.y
-            val dz = wz - camPos.z
-            val distSq = dx * dx + dy * dy + dz * dz
-            if (distSq > maxDistSq || distSq < 0.25) return null
-
-            val v = Vector3f(dx.toFloat(), dy.toFloat(), dz.toFloat())
+        fun projectPoint(p: Vector3f): Pair<Float, Float>? {
+            val v = Vector3f(
+                (p.x - camPos.x).toFloat(),
+                (p.y - camPos.y).toFloat(),
+                (p.z - camPos.z).toFloat(),
+            )
             invRot.transform(v)
             val depth = -v.z.toDouble()
-            if (depth <= 0.2) return null
-
+            if (depth <= 0.12) return null
             val ndcX = v.x.toDouble() / (depth * halfTanX)
             val ndcY = v.y.toDouble() / (depth * halfTanY)
-            if (ndcX < -0.96 || ndcX > 0.96 || ndcY < -0.92 || ndcY > 0.92) return null
-
-            val sx = ((ndcX + 1.0) * 0.5 * this.width).toInt()
-            val sy = ((1.0 - ndcY) * 0.5 * this.height).toInt()
-            return Triple(sx, sy, distSq)
+            if (ndcX < -1.25 || ndcX > 1.25 || ndcY < -1.25 || ndcY > 1.25) return null
+            val sx = ((ndcX + 1.0) * 0.5 * this.width).toFloat()
+            val sy = ((1.0 - ndcY) * 0.5 * this.height).toFloat()
+            return sx to sy
         }
 
-        val blocks = ArrayList<Projected3dBlock>()
-        val textDisplaysByEntityId = WorldAndHudTranslationHook.snapshotRecentRawHud().textDisplaysByEntityId
+        fun projectWorldQuad(
+            center: Vector3f,
+            rightAxis: Vector3f,
+            upAxis: Vector3f,
+            leftB: Float,
+            rightB: Float,
+            topB: Float,
+            botB: Float,
+        ): InlineAnnotationOverlay.Quad2D? {
+            fun corner(r: Float, u: Float): Vector3f = Vector3f(
+                center.x + rightAxis.x * r + upAxis.x * u,
+                center.y + rightAxis.y * r + upAxis.y * u,
+                center.z + rightAxis.z * r + upAxis.z * u,
+            )
+            val tl = projectPoint(corner(leftB, topB)) ?: return null
+            val tr = projectPoint(corner(rightB, topB)) ?: return null
+            val br = projectPoint(corner(rightB, botB)) ?: return null
+            val bl = projectPoint(corner(leftB, botB)) ?: return null
+            val q = InlineAnnotationOverlay.Quad2D(tl.first, tl.second, tr.first, tr.second, br.first, br.second, bl.first, bl.second)
+            val bbox = q.boundingBox()
+            // Ignore quads completely off-screen or smaller than 6x3 pixels
+            if (bbox[2] < 0 || bbox[0] > this.width || bbox[3] < 16 || bbox[1] > this.height) return null
+            if (bbox[2] - bbox[0] < 6 || bbox[3] - bbox[1] < 3) return null
+            return q
+        }
 
-        // 1. 3D Holograms / ArmorStand Nametags / Named Non-Player Entities / Display.TextDisplay
+        val out = ArrayList<InlineAnnotationOverlay.Perspective3dLineSpec>()
+        var objectsFound = 0
+
+        // 1. 3D Holograms / ArmorStand Nametags / Named Non-Player Entities / Display.TextDisplay (Billboard plane)
+        val billboardRight = Vector3f(1f, 0f, 0f).rotate(camRot)
+        val billboardUp = Vector3f(0f, 1f, 0f).rotate(camRot)
+        val textDisplaysByEntityId = WorldAndHudTranslationHook.snapshotRecentRawHud().textDisplaysByEntityId
+        val nametagPixelScale = 0.025f // Minecraft standard 1/40 block per font pixel for entity nametags
+
         for (entity in level.entitiesForRendering()) {
             if (entity is Player) continue
             val rawLabel: Component? = textDisplaysByEntityId[entity.id]
@@ -397,81 +419,133 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 自�
             val splitLines = extractReadableLines(rawLabel)
             if (splitLines.isEmpty()) continue
 
-            val proj = projectWorldPoint(entity.x, entity.y + entity.bbHeight + 0.35, entity.z, 26.0 * 26.0)
-                ?: continue
-            blocks.add(Projected3dBlock(splitLines, proj.first, proj.second, proj.third))
+            val dx = entity.x - camPos.x
+            val dy = (entity.y + entity.bbHeight + 0.35) - camPos.y
+            val dz = entity.z - camPos.z
+            if (dx * dx + dy * dy + dz * dz > 26.0 * 26.0) continue
+
+            val baseCenter = Vector3f(entity.x.toFloat(), (entity.y + entity.bbHeight + 0.35).toFloat(), entity.z.toFloat())
+            var anyAdded = false
+            val totalLines = splitLines.size
+            splitLines.forEachIndexed { lineIdx, lineComp ->
+                val lineW = font.width(lineComp).coerceAtLeast(6).toFloat()
+                val halfW = (lineW * 0.5f + 1.5f) * nametagPixelScale
+                val lineCenterYOffset = ((totalLines - 1) * 0.5f - lineIdx) * 10.0f * nametagPixelScale
+                val halfH = 4.8f * nametagPixelScale
+                val quad = projectWorldQuad(
+                    center = baseCenter,
+                    rightAxis = billboardRight,
+                    upAxis = billboardUp,
+                    leftB = -halfW,
+                    rightB = halfW,
+                    topB = lineCenterYOffset + halfH,
+                    botB = lineCenterYOffset - halfH,
+                )
+                if (quad != null) {
+                    out.add(InlineAnnotationOverlay.Perspective3dLineSpec(lineComp, quad))
+                    anyAdded = true
+                }
+            }
+            if (anyAdded) objectsFound++
         }
 
-        // 2. 3D Signs & Hanging Signs in loaded chunks around player (within 20 blocks)
+        // 2. 3D Signs & Hanging Signs (exact angled wooden board plane!)
         val centerChunkX = player.blockPosition().x shr 4
         val centerChunkZ = player.blockPosition().z shr 4
         val chunkSource = level.chunkSource
+        val signPixelScale = 1.0f / 96.0f // Minecraft SignRenderer exact scale
+
         for (cx in (centerChunkX - 2)..(centerChunkX + 2)) {
             for (cz in (centerChunkZ - 2)..(centerChunkZ + 2)) {
                 val chunk = chunkSource.getChunk(cx, cz, false) ?: continue
                 for (be in chunk.blockEntities.values) {
                     if (be !is SignBlockEntity) continue
                     val pos = be.blockPos
-                    val proj = projectWorldPoint(pos.x + 0.5, pos.y + 0.65, pos.z + 0.5, 20.0 * 20.0)
-                        ?: continue
+                    val dx = pos.x + 0.5 - camPos.x
+                    val dy = pos.y + 0.65 - camPos.y
+                    val dz = pos.z + 0.5 - camPos.z
+                    if (dx * dx + dy * dy + dz * dz > 18.0 * 18.0) continue
 
                     //? if >=26.3 {
-                    val signText = be.getText(be.getSlotPlayerIsFacing(player))
+                    val slot = be.getSlotPlayerIsFacing(player)
+                    val signText = be.getText(slot)
+                    val isFront = slot.name.equals("FRONT", ignoreCase = true)
                     //?}
                     //? if <=26.2 {
-                    /*val signText = if (be.isFacingFrontText(player)) be.frontText else be.backText
+                    /*val isFront = be.isFacingFrontText(player)
+                    val signText = if (isFront) be.frontText else be.backText
                     *///?}
-                    val readableSignLines = signText.getMessages(false)
-                        .filter { FancyFontNormalizer.containsTranslatableLetter(it.string) }
-                    if (readableSignLines.isEmpty()) continue
+                    val rawMessages = signText.getMessages(false)
+                    if (rawMessages.none { FancyFontNormalizer.containsTranslatableLetter(it.string) }) continue
 
-                    blocks.add(Projected3dBlock(readableSignLines, proj.first, proj.second, proj.third))
+                    val (boardCenter, rightAxis, upAxis) = computeSignPlane(be, isFront) ?: continue
+                    var anyAdded = false
+                    rawMessages.forEachIndexed { lineIdx, lineComp ->
+                        if (!FancyFontNormalizer.containsTranslatableLetter(lineComp.string)) return@forEachIndexed
+                        val lineW = font.width(lineComp).coerceAtLeast(6).toFloat()
+                        val halfW = (lineW * 0.5f + 1.5f) * signPixelScale
+                        val lineCenterY = (1.5f - lineIdx) * 10.0f * signPixelScale
+                        val halfH = 4.6f * signPixelScale
+                        val quad = projectWorldQuad(
+                            center = boardCenter,
+                            rightAxis = rightAxis,
+                            upAxis = upAxis,
+                            leftB = -halfW,
+                            rightB = halfW,
+                            topB = lineCenterY + halfH,
+                            botB = lineCenterY - halfH,
+                        )
+                        if (quad != null) {
+                            out.add(InlineAnnotationOverlay.Perspective3dLineSpec(lineComp, quad))
+                            anyAdded = true
+                        }
+                    }
+                    if (anyAdded) objectsFound++
                 }
             }
         }
 
-        // Place up to 16 closest 3D text blocks cleanly on screen (strictly avoiding bottom hotbar & top banner)
-        val out = ArrayList<InlineAnnotationOverlay.FrozenHudLineSpec>()
-        val placedRects = ArrayList<IntArray>()
-        val safeTopY = 22
-        val safeBottomY = (this.height - 54).coerceAtLeast(safeTopY + 20)
-
-        var placedObjects = 0
-        for (block in blocks.sortedBy { it.distSq }.take(16)) {
-            val blockW = block.lines.maxOfOrNull { font.width(it) }?.coerceAtLeast(24) ?: continue
-            val blockH = block.lines.size * 10
-            val x = (block.anchorX - blockW / 2).coerceIn(6, (this.width - blockW - 6).coerceAtLeast(6))
-            var y = (block.anchorY - blockH / 2).coerceIn(safeTopY, (safeBottomY - blockH).coerceAtLeast(safeTopY))
-
-            for (attempt in 0 until 8) {
-                val collides = placedRects.any { r ->
-                    x < r[2] + 6 && x + blockW + 6 > r[0] && y < r[3] + 4 && y + blockH + 4 > r[1]
-                }
-                if (!collides) break
-                val nextY = y + blockH + 6
-                y = if (nextY + blockH <= safeBottomY) nextY else (y - blockH - 6).coerceAtLeast(safeTopY)
-            }
-            placedRects.add(intArrayOf(x, y, x + blockW, y + blockH))
-            placedObjects++
-
-            block.lines.forEachIndexed { idx, lineComp ->
-                val lineW = font.width(lineComp)
-                val centeredX = x + ((blockW - lineW) / 2).coerceAtLeast(0)
-                out.add(
-                    InlineAnnotationOverlay.FrozenHudLineSpec(
-                        component = lineComp,
-                        formattedSeq = null,
-                        x = centeredX,
-                        y = y + idx * 10,
-                        height = 10,
-                        drawPillBackdrop = true,
-                        drawText = true,
-                    ),
-                )
-            }
-        }
-        capturedObjectCount = placedObjects
+        capturedObjectCount = objectsFound
         return out
+    }
+
+    /**
+     * Computes exact world-space `(boardCenter, rightAxis, upAxis)` lying flush on the sign's visible face.
+     */
+    private fun computeSignPlane(be: SignBlockEntity, isFront: Boolean): Triple<Vector3f, Vector3f, Vector3f>? {
+        val pos = be.blockPos
+        val state = be.blockState
+        val up = Vector3f(0f, 1f, 0f)
+
+        return when {
+            state.hasProperty(BlockStateProperties.HORIZONTAL_FACING) -> {
+                val facing = state.getValue(BlockStateProperties.HORIZONTAL_FACING)
+                val frontNormal = Vector3f(facing.stepX.toFloat(), 0f, facing.stepZ.toFloat())
+                val faceNormal = if (isFront) Vector3f(frontNormal) else Vector3f(frontNormal).negate()
+                val right = Vector3f(up).cross(faceNormal)
+                // Wall sign sits against the back block edge (offset ~0.41 toward wall)
+                val center = Vector3f(
+                    pos.x + 0.5f - frontNormal.x * 0.41f + faceNormal.x * 0.045f,
+                    pos.y + 0.51f,
+                    pos.z + 0.5f - frontNormal.z * 0.41f + faceNormal.z * 0.045f,
+                )
+                Triple(center, right, up)
+            }
+            state.hasProperty(BlockStateProperties.ROTATION_16) -> {
+                val rot16 = state.getValue(BlockStateProperties.ROTATION_16)
+                val angleRad = rot16 * (Math.PI * 2.0 / 16.0)
+                val frontNormal = Vector3f((-sin(angleRad)).toFloat(), 0f, cos(angleRad).toFloat())
+                val faceNormal = if (isFront) frontNormal else Vector3f(frontNormal).negate()
+                val right = Vector3f(up).cross(faceNormal)
+                val center = Vector3f(
+                    pos.x + 0.5f + faceNormal.x * 0.045f,
+                    pos.y + 0.78f,
+                    pos.z + 0.5f + faceNormal.z * 0.045f,
+                )
+                Triple(center, right, up)
+            }
+            else -> null
+        }
     }
 
     private fun extractReadableLines(comp: Component): List<Component> {

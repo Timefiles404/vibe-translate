@@ -57,8 +57,10 @@ public abstract class AbstractContainerScreenMixin extends Screen {
 
     @Inject(method = "extractTooltip", at = @At("HEAD"), cancellable = true)
     private void vibetranslate$onExtractTooltip(GuiGraphicsExtractor graphics, int mouseX, int mouseY, CallbackInfo ci) {
-        List<Component> rawLines = vibetranslate$captureRawHoveredTooltip();
+        ItemStack hoveredStack = vibetranslate$getHoveredStack();
+        List<Component> rawLines = vibetranslate$captureRawHoveredTooltip(hoveredStack);
         if (InlineAnnotationOverlay.INSTANCE.onContainerTooltipFrame(
+                hoveredStack,
                 rawLines,
                 mouseX,
                 mouseY,
@@ -107,8 +109,10 @@ public abstract class AbstractContainerScreenMixin extends Screen {
 
     @Inject(method = "renderTooltip", at = @At("HEAD"), cancellable = true)
     private void vibetranslate$onRenderTooltip(GuiGraphics graphics, int mouseX, int mouseY, CallbackInfo ci) {
-        List<Component> rawLines = vibetranslate$captureRawHoveredTooltip();
+        ItemStack hoveredStack = vibetranslate$getHoveredStack();
+        List<Component> rawLines = vibetranslate$captureRawHoveredTooltip(hoveredStack);
         if (InlineAnnotationOverlay.INSTANCE.onContainerTooltipFrame(
+                hoveredStack,
                 rawLines,
                 mouseX,
                 mouseY,
@@ -269,12 +273,16 @@ public abstract class AbstractContainerScreenMixin extends Screen {
     }
     *///?}
 
-    private List<Component> vibetranslate$captureRawHoveredTooltip() {
+    private ItemStack vibetranslate$getHoveredStack() {
         if (this.hoveredSlot == null || !this.hoveredSlot.hasItem()) {
             return null;
         }
         ItemStack stack = this.hoveredSlot.getItem();
-        if (stack.isEmpty()) {
+        return stack.isEmpty() ? null : stack;
+    }
+
+    private List<Component> vibetranslate$captureRawHoveredTooltip(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
             return null;
         }
         return TooltipTranslationHook.INSTANCE.withForcedRawPeek(() -> this.getTooltipFromContainerItem(stack));

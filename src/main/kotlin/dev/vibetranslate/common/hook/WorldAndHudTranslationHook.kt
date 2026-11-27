@@ -5,6 +5,7 @@ import dev.vibetranslate.common.bridge.McComponentAstBridge
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
 import dev.vibetranslate.core.model.TextImportance
+import dev.vibetranslate.core.pipeline.FancyFontNormalizer
 import dev.vibetranslate.core.pipeline.MultiLineCohesionPlanner
 import dev.vibetranslate.core.pipeline.TranslationCoordinator
 import java.util.concurrent.ConcurrentHashMap
@@ -73,6 +74,21 @@ object WorldAndHudTranslationHook {
     private val recentRawBossBars = ConcurrentHashMap<String, TimedComponent>()
     private val recentRawTextDisplays = ConcurrentHashMap<Int, TimedComponent>()
 
+    /**
+     * Ring buffer of recent readable ephemeral HUD texts (Title, Subtitle, BossBar, ActionBar,
+     * Scoreboard, Held-Item) that cannot easily be clicked directly in-world. Strictly filters
+     * out pure PUA resource-pack HUD textures (e.g. steampunk health/stamina bars).
+     */
+    data class RecentEphemeralHudEntry(
+        val tag: String,
+        val rawComponent: Component,
+        val plainKey: String,
+        val timestampMs: Long,
+    )
+
+    private val ephemeralLock = Any()
+    private val recentEphemeralRing = ArrayDeque<RecentEphemeralHudEntry>(16)
+
     data class LiveHudRawSnapshot(
         val actionBar: Component?,
         val title: Component?,
@@ -82,11 +98,93 @@ object WorldAndHudTranslationHook {
         val textDisplaysByEntityId: Map<Int, Component>,
     )
 
+    fun recordRecentEphemeral(tag: String, original: Component?) {
+        if (original == null) return
+        val plain = original.string.trim()
+        if (plain.length < 2) return
+        // Strictly ignore pure PUA resource-pack HUD textures (e.g. Mine In Abyss steampunk bars)
+        if (!FancyFontNormalizer.containsTranslatableLetter(plain)) return
+        val key = "$tag|${plain.lowercase()}"
+        val now = System.currentTimeMillis()
+        synchronized(ephemeralLock) {
+            recentEphemeralRing.removeIf { it.plainKey == key }
+            recentEphemeralRing.addFirst(RecentEphemeralHudEntry(tag, original, key, now))
+            while (recentEphemeralRing.size > 14) {
+                recentEphemeralRing.removeLast()
+            }
+        }
+    }
+
+    fun snapshotRecentEphemeralEntries(maxItems: Int = 10): List<RecentEphemeralHudEntry> {
+        // Also capture live sidebar scoreboard lines if any exist right now
+        val liveSidebar = captureReadableSidebarLines()
+        synchronized(ephemeralLock) {
+            val out = ArrayList<RecentEphemeralHudEntry>(maxItems)
+            val seen = HashSet<String>()
+            for (entry in recentEphemeralRing) {
+                if (seen.add(entry.rawComponent.string.trim().lowercase())) {
+                    out.add(entry)
+                    if (out.size >= maxItems) return out
+                }
+            }
+            val now = System.currentTimeMillis()
+            for (sb in liveSidebar) {
+                val k = sb.string.trim().lowercase()
+                if (seen.add(k)) {
+                    out.add(RecentEphemeralHudEntry("记分板", sb, "记分板|$k", now))
+                    if (out.size >= maxItems) break
+                }
+            }
+            return out
+        }
+    }
+
+    private fun captureReadableSidebarLines(): List<Component> {
+        val mc = Minecraft.getInstance() ?: return emptyList()
+        val level = mc.level ?: return emptyList()
+        val scoreboard = level.scoreboard
+        return runCatching {
+            //? if >=1.21.1 {
+            val objective = scoreboard.getDisplayObjective(DisplaySlot.SIDEBAR) ?: return emptyList()
+            val list = ArrayList<Component>()
+            if (FancyFontNormalizer.containsTranslatableLetter(objective.displayName.string)) {
+                list.add(objective.displayName)
+            }
+            scoreboard.listPlayerScores(objective)
+                .filter { !it.isHidden }
+                .sortedWith(compareByDescending<net.minecraft.world.scores.PlayerScoreEntry> { it.value }.thenBy { it.owner.lowercase() })
+                .take(10)
+                .forEach { entry ->
+                    val comp = PlayerTeam.formatNameForTeam(scoreboard.getPlayersTeam(entry.owner), entry.ownerName())
+                    if (FancyFontNormalizer.containsTranslatableLetter(comp.string)) list.add(comp)
+                }
+            list
+            //?}
+            //? if <=1.20.1 {
+            /*val objective = scoreboard.getDisplayObjective(1) ?: return emptyList()
+            val list = ArrayList<Component>()
+            if (FancyFontNormalizer.containsTranslatableLetter(objective.displayName.string)) {
+                list.add(objective.displayName)
+            }
+            scoreboard.getPlayerScores(objective)
+                .filter { it.owner != null && !it.owner.startsWith("#") }
+                .sortedWith(compareByDescending<net.minecraft.world.scores.Score> { it.score }.thenBy { it.owner.lowercase() })
+                .take(10)
+                .forEach { score ->
+                    val comp = PlayerTeam.formatNameForTeam(scoreboard.getPlayersTeam(score.owner), Component.literal(score.owner))
+                    if (FancyFontNormalizer.containsTranslatableLetter(comp.string)) list.add(comp)
+                }
+            list
+            *///?}
+        }.getOrDefault(emptyList())
+    }
+
     fun recordRawBossBar(original: Component?) {
         if (original == null) return
         val key = original.string.trim()
         if (key.isNotEmpty()) {
             recentRawBossBars[key] = TimedComponent(original, System.currentTimeMillis())
+            recordRecentEphemeral("Boss", original)
         }
     }
 
@@ -94,6 +192,7 @@ object WorldAndHudTranslationHook {
         if (original == null) return
         if (original.string.isNotBlank()) {
             recentRawHeldItem = TimedComponent(original, System.currentTimeMillis())
+            recordRecentEphemeral("手持", original)
         }
     }
 
@@ -561,6 +660,7 @@ object WorldAndHudTranslationHook {
     fun onHudSetOverlayMessage(hudMutator: HudOverlayMutator, message: Component?): Component? {
         if (message != null && message.string.isNotBlank()) {
             recentRawActionBar = TimedComponent(message, System.currentTimeMillis())
+            recordRecentEphemeral("动作栏", message)
         }
         return resolveHudEventComponent(
             original = message,
@@ -572,6 +672,7 @@ object WorldAndHudTranslationHook {
     fun onHudSetTitle(hudMutator: HudOverlayMutator, title: Component?): Component? {
         if (title != null && title.string.isNotBlank()) {
             recentRawTitle = TimedComponent(title, System.currentTimeMillis())
+            recordRecentEphemeral("标题", title)
         }
         return resolveHudEventComponent(
             original = title,
@@ -583,6 +684,7 @@ object WorldAndHudTranslationHook {
     fun onHudSetSubtitle(hudMutator: HudOverlayMutator, subtitle: Component?): Component? {
         if (subtitle != null && subtitle.string.isNotBlank()) {
             recentRawSubtitle = TimedComponent(subtitle, System.currentTimeMillis())
+            recordRecentEphemeral("副标题", subtitle)
         }
         return resolveHudEventComponent(
             original = subtitle,
