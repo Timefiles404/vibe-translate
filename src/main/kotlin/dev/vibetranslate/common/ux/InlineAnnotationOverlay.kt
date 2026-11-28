@@ -187,11 +187,17 @@ object InlineAnnotationOverlay {
 
     private var activeSurfaceLines: List<RenderedTextLine> = emptyList()
     private var dragState: DragSelectionState? = null
+    private var pendingNoAltDrag: Pair<Int, Int>? = null // (lineIdx, charIdx) for direct non-Alt drag in DEFAULT_ORIGINAL mode
     private var popover: InlineInputPopoverState? = null
     private var pinnedCard: PinnedInspectCardState? = null
     private var clickableRects: List<ClickableRect> = emptyList()
     private var activeCardBounds: IntArray? = null // [x1, y1, x2, y2]
     private var activePopoverBounds: IntArray? = null // [x1, y1, x2, y2]
+
+    private var containerPrevAltDown: Boolean = false
+    private var containerAltPressStartMs: Long = 0L
+    private var containerLastShortAltTapMs: Long = 0L
+    private var containerDoubleAltFrozen: Boolean = false
 
     private const val FROZEN_TOOLTIP_HEADER = "ALT 锁定 · 拖选词条标注 / 点击高亮词查看"
 
@@ -228,6 +234,7 @@ object InlineAnnotationOverlay {
     fun onScreenClosed() {
         activeSurfaceLines = emptyList()
         dragState = null
+        pendingNoAltDrag = null
         popover = null
         pinnedCard = null
         clickableRects = emptyList()
@@ -236,6 +243,8 @@ object InlineAnnotationOverlay {
         frozenTooltip = null
         lastPreAltTooltipLines = emptyList()
         lastPreAltStackRef = null
+        containerPrevAltDown = false
+        containerDoubleAltFrozen = false
         ephemeralDrawerOpen = false
         ephemeralDrawerToggleRect = null
         cached3dSpecsRef = null
@@ -264,6 +273,24 @@ object InlineAnnotationOverlay {
         val altDown = PlatformInputBridge.isAltDown()
         val font = Minecraft.getInstance()?.font ?: return false
         val now = System.currentTimeMillis()
+        val isAltPeekTranslationMode =
+            ClientSessionRuntime.uxPreferences.altDisplayMode == dev.vibetranslate.core.ux.AltDisplayMode.DEFAULT_ORIGINAL_ALT_TRANSLATED
+
+        // Track Double-Tap Alt inside ContainerScreen so DEFAULT_ORIGINAL_ALT_TRANSLATED mode can freeze
+        // tooltips for drag-annotation on Double-Tap Alt while Single-Hold Alt peeks the translated tooltip cleanly!
+        if (altDown && !containerPrevAltDown) {
+            containerAltPressStartMs = now
+            containerDoubleAltFrozen = (now - containerLastShortAltTapMs) in 1L..420L
+        } else if (!altDown && containerPrevAltDown) {
+            val held = now - containerAltPressStartMs
+            if (!containerDoubleAltFrozen && held in 1L..320L) {
+                containerLastShortAltTapMs = now
+            } else {
+                containerLastShortAltTapMs = 0L
+            }
+            containerDoubleAltFrozen = false
+        }
+        containerPrevAltDown = altDown
 
         // Capture clean pre-Alt tooltip BEFORE any third-party NBT/Component mod intercepts Alt!
         if (!altDown && !rawLines.isNullOrEmpty() && !looksLikeComponentOrNbtDump(rawLines)) {
@@ -274,7 +301,8 @@ object InlineAnnotationOverlay {
             lastPreAltTimestampMs = now
         }
 
-        val shouldStayFrozen = altDown || popover != null || pinnedCard != null || dragState != null
+        val altWantsFreeze = if (isAltPeekTranslationMode) containerDoubleAltFrozen else altDown
+        val shouldStayFrozen = altWantsFreeze || popover != null || pinnedCard != null || dragState != null
         if (!shouldStayFrozen) {
             frozenTooltip = null
             return false
@@ -380,7 +408,10 @@ object InlineAnnotationOverlay {
         painter: OverlayPainter,
     ) {
         val altDown = PlatformInputBridge.isAltDown()
-        if (!altDown && !isKeepOriginalPeekActive()) {
+        val isAltPeekTranslationMode =
+            ClientSessionRuntime.uxPreferences.altDisplayMode == dev.vibetranslate.core.ux.AltDisplayMode.DEFAULT_ORIGINAL_ALT_TRANSLATED
+        val allowFrozenRender = if (isAltPeekTranslationMode) containerDoubleAltFrozen else altDown
+        if (!allowFrozenRender && !isKeepOriginalPeekActive()) {
             frozenTooltip = null
             activeSurfaceLines = emptyList()
             clickableRects = emptyList()
@@ -485,7 +516,8 @@ object InlineAnnotationOverlay {
             ephemeralDrawerOpen = false
         }
 
-        if (!altDown && !isKeepOriginalPeekActive() && !ephemeralDrawerOpen) {
+        val originalAnnotationActive = ClientSessionRuntime.isOriginalAnnotationActive(altDown)
+        if (!originalAnnotationActive && !isKeepOriginalPeekActive() && !ephemeralDrawerOpen) {
             activeSurfaceLines = emptyList()
             clickableRects = emptyList()
             renderToastIfActive(painter, screenWidth, screenHeight)
@@ -497,8 +529,8 @@ object InlineAnnotationOverlay {
         val targetLang = ClientSessionRuntime.profiler.preferredLanguage()
         val builtLines = ArrayList<RenderedTextLine>()
 
-        // 1. Visible Chat lines (active when holding Alt or interacting with chat popover/card)
-        if ((altDown || isKeepOriginalPeekActive()) && chatBridge != null) {
+        // 1. Visible Chat lines (active when holding Alt in default mode, OR directly without Alt in DEFAULT_ORIGINAL mode!)
+        if ((originalAnnotationActive || isKeepOriginalPeekActive()) && chatBridge != null) {
             val trimmed = chatBridge.`vibetranslate$getTrimmedMessages`()
             val scrollPos = chatBridge.`vibetranslate$getChatScrollbarPos`().coerceAtLeast(0)
             val scale = chatBridge.`vibetranslate$getChatScale`().coerceIn(0.1, 1.0)
@@ -532,13 +564,15 @@ object InlineAnnotationOverlay {
                 drawLineHighlightOutlines(painter, rLine, mouseX, mouseY)
             }
 
-            // Subtle Alt-Inspect micro hint pill near top-left of chat area
-            val hintText = Component.literal("ALT 划词标注中 · 拖拽框选词语 / 点击高亮词查看投票").withStyle(ChatFormatting.AQUA)
-            val hintW = font.width(hintText) + 10
-            val hintY = (baseY - (visibleCount.coerceAtLeast(1) * lineHeight * scale).toInt() - 16).coerceAtLeast(6)
-            painter.fillRect(leftX, hintY, leftX + hintW, hintY + 12, 0xCC111827.toInt())
-            drawBorderOnly(painter, leftX, hintY, leftX + hintW, hintY + 12, 0x9938E8C6.toInt())
-            painter.drawText(font, hintText, leftX + 5, hintY + 2, 0xFF8BE9FD.toInt())
+            // Show hint pill only when holding Alt (keep DEFAULT_ORIGINAL mode clutter-free during normal chatting!)
+            if (altDown) {
+                val hintText = Component.literal("ALT 划词标注中 · 拖拽框选词语 / 点击高亮词查看投票").withStyle(ChatFormatting.AQUA)
+                val hintW = font.width(hintText) + 10
+                val hintY = (baseY - (visibleCount.coerceAtLeast(1) * lineHeight * scale).toInt() - 16).coerceAtLeast(6)
+                painter.fillRect(leftX, hintY, leftX + hintW, hintY + 12, 0xCC111827.toInt())
+                drawBorderOnly(painter, leftX, hintY, leftX + hintW, hintY + 12, 0x9938E8C6.toInt())
+                painter.drawText(font, hintText, leftX + 5, hintY + 2, 0xFF8BE9FD.toInt())
+            }
         }
 
         // 2. Recent Ephemeral HUD / Title / Subtitle / BossBar / ActionBar / Scoreboard Mini-Drawer (top-right)
@@ -820,7 +854,11 @@ object InlineAnnotationOverlay {
             return true
         }
 
-        if (!PlatformInputBridge.isAltDown() && frozenTooltip == null && !ephemeralDrawerOpen && activeSurfaceLines.none { it.perspectiveQuad != null }) {
+        val altDown = PlatformInputBridge.isAltDown()
+        val directNoAltDragAllowed =
+            ClientSessionRuntime.uxPreferences.altDisplayMode == dev.vibetranslate.core.ux.AltDisplayMode.DEFAULT_ORIGINAL_ALT_TRANSLATED &&
+                !altDown
+        if (!altDown && !directNoAltDragAllowed && frozenTooltip == null && !ephemeralDrawerOpen && activeSurfaceLines.none { it.perspectiveQuad != null }) {
             return false
         }
 
@@ -832,6 +870,22 @@ object InlineAnnotationOverlay {
             pinnedCard = null
             val (lineIdx, charIdx) = hit
             val line = activeSurfaceLines[lineIdx]
+            // In DEFAULT_ORIGINAL_ALT_TRANSLATED mode without Alt held:
+            // - Clicking a highlighted term immediately opens its inspect card.
+            // - Pressing on plain chat text arms `pendingNoAltDrag` without swallowing single-click links;
+            //   dragging then seamlessly activates word-boundary selection!
+            if (directNoAltDragAllowed && frozenTooltip == null && !ephemeralDrawerOpen && line.perspectiveQuad == null) {
+                val clickedHighlight = findHighlightAtChar(line, charIdx)
+                if (clickedHighlight != null) {
+                    val (ax, ay) = anchorForSpan(line, clickedHighlight.startIndex, clickedHighlight.endIndexExclusive, mx, my)
+                    pinnedCard = PinnedInspectCardState(span = clickedHighlight, anchorX = ax, anchorY = ay)
+                    pendingNoAltDrag = null
+                    return true
+                }
+                pendingNoAltDrag = lineIdx to charIdx
+                return false
+            }
+
             val snapped = WordBoundarySnapper.snapDragSelection(line.plainText, charIdx, charIdx)
             dragState = DragSelectionState(
                 lineIndex = lineIdx,
@@ -842,6 +896,7 @@ object InlineAnnotationOverlay {
             return true
         }
 
+        pendingNoAltDrag = null
         // Clicked outside while pinned/frozen
         if (pinnedCard != null) {
             pinnedCard = null
@@ -851,8 +906,27 @@ object InlineAnnotationOverlay {
     }
 
     fun onMouseDragged(mouseX: Double, mouseY: Double, button: Int): Boolean {
-        val current = dragState ?: return false
         if (button != 0) return false
+        var current = dragState
+        if (current == null) {
+            val pending = pendingNoAltDrag ?: return false
+            val line = activeSurfaceLines.getOrNull(pending.first) ?: run {
+                pendingNoAltDrag = null
+                return false
+            }
+            val charIdx = pixelPointToCharIndex(line, mouseX.toInt(), mouseY.toInt())
+            if (abs(charIdx - pending.second) < 1) return false
+            val snapped = WordBoundarySnapper.snapDragSelection(line.plainText, pending.second, charIdx)
+            current = DragSelectionState(
+                lineIndex = pending.first,
+                anchorCharIndex = pending.second,
+                currentCharIndex = charIdx,
+                snapped = snapped,
+            )
+            dragState = current
+            pendingNoAltDrag = null
+            return true
+        }
         val line = activeSurfaceLines.getOrNull(current.lineIndex) ?: return false
 
         val charIdx = pixelPointToCharIndex(line, mouseX.toInt(), mouseY.toInt())
@@ -862,6 +936,7 @@ object InlineAnnotationOverlay {
     }
 
     fun onMouseReleased(mouseX: Double, mouseY: Double, button: Int): Boolean {
+        pendingNoAltDrag = null
         val finished = dragState ?: return false
         if (button != 0) return false
         dragState = null

@@ -1,9 +1,15 @@
 package dev.vibetranslate.common.runtime
 
 import dev.vibetranslate.common.VibeTranslateClient
+import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.hook.ClientLanguageHook
 import dev.vibetranslate.common.hook.InboundChatHook
+import dev.vibetranslate.common.ux.HudCompanionOverlay
+import dev.vibetranslate.common.ux.InlineAnnotationOverlay
 import dev.vibetranslate.core.VibeTranslateCore
+import dev.vibetranslate.core.ux.AltDisplayMode
+import dev.vibetranslate.core.ux.UxPreferences
+import dev.vibetranslate.core.ux.UxPreferencesStore
 import dev.vibetranslate.core.auth.AuthEndpoints
 import dev.vibetranslate.core.auth.AuthProviderId
 import dev.vibetranslate.core.auth.CredentialStore
@@ -95,6 +101,47 @@ object ClientSessionRuntime {
 
     lateinit var configRoot: Path
         private set
+    private lateinit var uxPreferencesStore: UxPreferencesStore
+
+    @Volatile
+    var uxPreferences: UxPreferences = UxPreferences.DEFAULT
+        private set
+
+    /**
+     * Single source of truth for whether translated text should currently be displayed on screen:
+     * - [AltDisplayMode.DEFAULT_TRANSLATED_ALT_ORIGINAL]: translated normally, original when holding Alt.
+     * - [AltDisplayMode.DEFAULT_ORIGINAL_ALT_TRANSLATED]: original normally, translated when holding Alt.
+     */
+    @JvmOverloads
+    fun shouldDisplayTranslation(
+        altDown: Boolean = PlatformInputBridge.isAltDown(),
+        keepOriginalPeek: Boolean = InlineAnnotationOverlay.isKeepOriginalPeekActive(),
+    ): Boolean {
+        if (keepOriginalPeek || dev.vibetranslate.common.ux.HudAltInspectController.isInspectScreenOpen()) return false
+        return when (uxPreferences.altDisplayMode) {
+            AltDisplayMode.DEFAULT_TRANSLATED_ALT_ORIGINAL -> !altDown
+            AltDisplayMode.DEFAULT_ORIGINAL_ALT_TRANSLATED -> altDown
+        }
+    }
+
+    /**
+     * Single source of truth for whether original text is currently displayed & directly draggable
+     * for word annotation in ChatScreen without needing to hold Alt.
+     */
+    fun isOriginalAnnotationActive(altDown: Boolean = PlatformInputBridge.isAltDown()): Boolean {
+        return !shouldDisplayTranslation(altDown = altDown)
+    }
+
+    fun updateUxPreferences(updated: UxPreferences) {
+        val clamped = updated.clamped()
+        uxPreferences = clamped
+        if (::uxPreferencesStore.isInitialized) {
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                uxPreferencesStore.save(clamped)
+            }
+        }
+        InboundChatHook.syncChatAltPeek()
+    }
     lateinit var p2pIdentity: P2pSigningIdentity
         private set
     lateinit var localPeerId: String
@@ -162,10 +209,20 @@ object ClientSessionRuntime {
         runCatching { diagnostics.recordHookError(surface, throwable) }
     }
 
+    fun layoutDiagnosticsPathOrNull(): Path? {
+        return if (::configRoot.isInitialized) {
+            configRoot.resolve("layout-diagnostics.log")
+        } else {
+            null
+        }
+    }
+
     private fun bootstrapInternal() {
         val mc = Minecraft.getInstance()
         val gameDir = mc?.gameDirectory?.toPath() ?: Path.of(".")
         configRoot = gameDir.resolve("config").resolve(VibeTranslateCore.MOD_ID)
+        uxPreferencesStore = UxPreferencesStore(configRoot)
+        uxPreferences = uxPreferencesStore.load()
         p2pIdentity = P2pSigningIdentity.loadOrCreate(configRoot)
         localPeerId = p2pIdentity.peerId
         p2pMesh = BoundaryP2pMeshService(
@@ -736,6 +793,7 @@ object ClientSessionRuntime {
         currentWorldBoundary = null
         lastSyncedEnvToken = ""
         epochManager.advanceEpoch()
+        HudCompanionOverlay.clearIfActive()
         guard.updateOnlinePlayers(emptyList())
         if (::p2pMesh.isInitialized) {
             p2pMesh.attachToBoundary(null)
@@ -761,21 +819,35 @@ object ClientSessionRuntime {
     }
 
     private fun syncOnlinePlayers(mc: Minecraft) {
-        val conn = mc.connection ?: return
-        val names = ArrayList<String>()
-        for (info in conn.onlinePlayers) {
-            val profile = info.profile ?: continue
+        val names = LinkedHashSet<String>()
+        runCatching { mc.user?.name }.getOrNull()?.takeIf { it.isNotBlank() }?.let { names.add(it) }
+        mc.player?.gameProfile?.let { profile ->
             //? if >=1.21.11 {
-            val name = profile.name()
+            val selfName = profile.name()
             //?}
             //? if <=1.21.4 {
-            /*val name = profile.name
+            /*val selfName = profile.name
             *///?}
-            if (!name.isNullOrBlank()) {
-                names.add(name)
+            if (!selfName.isNullOrBlank()) names.add(selfName)
+        }
+        val conn = mc.connection
+        if (conn != null) {
+            for (info in conn.onlinePlayers) {
+                val profile = info.profile ?: continue
+                //? if >=1.21.11 {
+                val name = profile.name()
+                //?}
+                //? if <=1.21.4 {
+                /*val name = profile.name
+                *///?}
+                if (!name.isNullOrBlank()) {
+                    names.add(name)
+                }
             }
         }
-        guard.updateOnlinePlayers(names)
+        if (names.isNotEmpty()) {
+            guard.updateOnlinePlayers(names.toList())
+        }
     }
 
     private fun collectLoadedModSignatures(): List<String> {

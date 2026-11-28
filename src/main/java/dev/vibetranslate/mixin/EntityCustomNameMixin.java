@@ -1,7 +1,6 @@
 package dev.vibetranslate.mixin;
 
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook;
-import dev.vibetranslate.core.model.TextImportance;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.network.chat.Component;
@@ -33,10 +32,7 @@ public abstract class EntityCustomNameMixin<T extends Entity> {
         if (entity instanceof Player) return;
         Component original = cir.getReturnValue();
         if (original == null || !Minecraft.getInstance().isSameThread()) return;
-        Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
-                original,
-                TextImportance.STANDARD_UI
-        );
+        Component translated = WorldAndHudTranslationHook.INSTANCE.translateEntityNameTag(entity, original);
         if (translated != null && translated != original) {
             cir.setReturnValue(translated);
         }
@@ -49,10 +45,7 @@ public abstract class EntityCustomNameMixin<T extends Entity> {
         if (entity instanceof Player || displayName == null || !Minecraft.getInstance().isSameThread()) {
             return displayName;
         }
-        Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
-                displayName,
-                TextImportance.STANDARD_UI
-        );
+        Component translated = WorldAndHudTranslationHook.INSTANCE.translateEntityNameTag(entity, displayName);
         return translated != null ? translated : displayName;
     }
     *///?}

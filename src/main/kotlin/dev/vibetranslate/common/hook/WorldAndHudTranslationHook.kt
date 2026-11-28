@@ -2,19 +2,23 @@ package dev.vibetranslate.common.hook
 
 import dev.vibetranslate.common.VibeTranslateClient
 import dev.vibetranslate.common.bridge.McComponentAstBridge
-import dev.vibetranslate.common.bridge.PlatformInputBridge
+import dev.vibetranslate.common.bridge.McComponentLayoutGuard
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
+import dev.vibetranslate.common.ux.HudCompanionOverlay
 import dev.vibetranslate.core.model.TextImportance
 import dev.vibetranslate.core.pipeline.FancyFontNormalizer
+import dev.vibetranslate.core.pipeline.MicroBatchScheduler
 import dev.vibetranslate.core.pipeline.MultiLineCohesionPlanner
 import dev.vibetranslate.core.pipeline.TranslationCoordinator
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.sqrt
 import net.minecraft.client.Minecraft
 import net.minecraft.network.chat.Component
 import net.minecraft.network.chat.FormattedText
 import net.minecraft.network.chat.MutableComponent
 import net.minecraft.network.chat.Style
+import net.minecraft.world.entity.Entity
 import net.minecraft.world.scores.PlayerTeam
 //? if >=1.21.1 {
 import net.minecraft.world.scores.DisplaySlot
@@ -26,6 +30,7 @@ interface SignCacheInvalidator {
 
 interface TextDisplayCacheInvalidator {
     fun `vibetranslate$invalidateDisplayCache`()
+    fun `vibetranslate$markDisplayPending`(pending: Boolean)
 }
 
 interface HudOverlayMutator {
@@ -56,6 +61,9 @@ object WorldAndHudTranslationHook {
     @Volatile
     private var sidebarCohesiveLineMap: Map<String, String> = emptyMap()
 
+    @Volatile
+    private var activeSidebarRawKeys: Set<String> = emptySet()
+
     // Lightweight recent raw-text registry for Crosshair Alt-Freeze Inspect Mode (`HudAltInspectScreen`)
     private data class TimedComponent(val component: Component, val timestampMs: Long)
 
@@ -79,6 +87,7 @@ object WorldAndHudTranslationHook {
         val translated: Component?, // null = Bypassed or MissPending (use original)
         val isMissPending: Boolean,
         val observedPutRev: Long,
+        var observedPriority: Int = MicroBatchScheduler.PRIORITY_NORMAL,
     )
 
     private var frameCacheBoundaryId: String = ""
@@ -255,16 +264,62 @@ object WorldAndHudTranslationHook {
     fun currentBookRefreshRevision(): Long = bookRefreshCounter.get()
 
     /**
+     * Computes gaze/crosshair priority for a 3D world entity (`ArmorStand` hologram, NPC nametag,
+     * `Display.TextDisplay`) using `player.eyePosition`, `player.lookAngle`, and `crosshairPickEntity`.
+     * Entities right under the player's gaze jump to [MicroBatchScheduler.PRIORITY_URGENT] ahead of
+     * dozens of peripheral/background holograms!
+     */
+    fun computeEntityGazePriority(entity: Entity?): Int {
+        if (entity == null) return MicroBatchScheduler.PRIORITY_NORMAL
+        val mc = Minecraft.getInstance() ?: return MicroBatchScheduler.PRIORITY_NORMAL
+        if (mc.crosshairPickEntity === entity) return MicroBatchScheduler.PRIORITY_URGENT
+        val player = mc.player ?: return MicroBatchScheduler.PRIORITY_NORMAL
+        val eye = player.eyePosition
+        val look = player.lookAngle
+        val dx = entity.x - eye.x
+        val dy = (entity.y + entity.bbHeight * 0.85) - eye.y
+        val dz = entity.z - eye.z
+        val distSq = dx * dx + dy * dy + dz * dz
+        if (distSq < 1e-4) return MicroBatchScheduler.PRIORITY_URGENT
+        val invDist = 1.0 / sqrt(distSq)
+        val dot = (dx * look.x + dy * look.y + dz * look.z) * invDist
+        return when {
+            distSq <= 10.0 * 10.0 && dot >= 0.80 -> MicroBatchScheduler.PRIORITY_URGENT
+            distSq <= 20.0 * 20.0 && dot >= 0.90 -> MicroBatchScheduler.PRIORITY_URGENT
+            distSq <= 28.0 * 28.0 && dot >= 0.65 -> MicroBatchScheduler.PRIORITY_HIGH
+            else -> MicroBatchScheduler.PRIORITY_LOW
+        }
+    }
+
+    /**
+     * Gaze-prioritized 3D entity overhead nametag translator (called by `EntityCustomNameMixin`).
+     */
+    fun translateEntityNameTag(entity: Entity?, original: Component?): Component? {
+        if (original == null) return null
+        val gazePriority = computeEntityGazePriority(entity)
+        return translateFrameComponent(
+            original = original,
+            importance = TextImportance.STANDARD_UI,
+            surface = McComponentLayoutGuard.Surface.WORLD_TEXT,
+            priority = gazePriority,
+        )
+    }
+
+    /**
      * Generic per-frame semantic Component translator (used by BossBar, Scoreboard, Entity CustomName).
      * Backed by a main-thread identity + bounded structural frame cache (<0.0005ms on repeat frames).
      */
+    @JvmOverloads
     fun translateFrameComponent(
         original: Component?,
         importance: TextImportance = TextImportance.EPHEMERAL_HUD,
+        surface: McComponentLayoutGuard.Surface = McComponentLayoutGuard.Surface.BOSS_BAR,
+        priority: Int = MicroBatchScheduler.PRIORITY_NORMAL,
     ): Component? {
         InboundChatHook.syncChatAltPeek()
         if (original == null) return null
-        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return original
+        if (reentrancyGuard.get()) return original
+        val showTranslated = ClientSessionRuntime.shouldDisplayTranslation()
 
         reentrancyGuard.set(true)
         try {
@@ -291,13 +346,25 @@ object WorldAndHudTranslationHook {
 
             val l1PutRev = ClientSessionRuntime.l1Cache.putRevision()
             val cached = frameIdentityCache[original] ?: frameStructuralCache[original]
-            if (cached != null && (!cached.isMissPending || cached.observedPutRev == l1PutRev)) {
-                return cached.translated ?: original
+            val needsPriorityBoost = cached != null &&
+                cached.isMissPending &&
+                priority >= MicroBatchScheduler.PRIORITY_HIGH &&
+                priority > cached.observedPriority
+            if (cached != null && !needsPriorityBoost && (!cached.isMissPending || cached.observedPutRev == l1PutRev)) {
+                return if (showTranslated) (cached.translated ?: original) else original
+            }
+
+            if (McComponentLayoutGuard.inspect(original, surface) != McComponentLayoutGuard.LayoutVerdict.SAFE) {
+                if (surface.isHudOverlay) {
+                    HudCompanionOverlay.onLayoutGuardedHud(surface, original)
+                }
+                cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = false, observedPutRev = l1PutRev, observedPriority = priority))
+                return original
             }
 
             val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(original)
             if (boundary.isDormant && !isServerAuthored) {
-                cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = false, observedPutRev = l1PutRev))
+                cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = false, observedPutRev = l1PutRev, observedPriority = priority))
                 return original
             }
 
@@ -310,22 +377,23 @@ object WorldAndHudTranslationHook {
                 gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                 importance = importance,
                 allowBoundaryProbing = isServerAuthored,
+                priority = priority,
                 onAstReady = null,
             )
             return when (res) {
                 is TranslationCoordinator.SyncResolution.Hit -> {
                     val built = McComponentAstBridge.fromAstNode(res.translated).also { logE2eOnce("FrameHUD", it) }
-                    cacheFrameEntry(original, FrameCacheEntry(built, isMissPending = false, observedPutRev = l1PutRev))
-                    built
+                    cacheFrameEntry(original, FrameCacheEntry(built, isMissPending = false, observedPutRev = l1PutRev, observedPriority = priority))
+                    if (showTranslated) built else original
                 }
                 is TranslationCoordinator.SyncResolution.Bypassed -> {
                     if (boundary.state != dev.vibetranslate.core.boundary.BoundaryState.PROBING) {
-                        cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = false, observedPutRev = l1PutRev))
+                        cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = false, observedPutRev = l1PutRev, observedPriority = priority))
                     }
                     original
                 }
                 is TranslationCoordinator.SyncResolution.MissPending -> {
-                    cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = true, observedPutRev = l1PutRev))
+                    cacheFrameEntry(original, FrameCacheEntry(null, isMissPending = true, observedPutRev = l1PutRev, observedPriority = priority))
                     original
                 }
             }
@@ -345,12 +413,14 @@ object WorldAndHudTranslationHook {
         frameStructuralCache[original] = entry
     }
 
+    @JvmOverloads
     fun translateMutableFrameComponent(
         original: MutableComponent?,
         importance: TextImportance = TextImportance.EPHEMERAL_HUD,
+        surface: McComponentLayoutGuard.Surface = McComponentLayoutGuard.Surface.SCOREBOARD,
     ): MutableComponent? {
         if (original == null) return null
-        val out = translateFrameComponent(original, importance) ?: return null
+        val out = translateFrameComponent(original, importance, surface) ?: return null
         return out as? MutableComponent ?: out.copy()
     }
 
@@ -361,23 +431,38 @@ object WorldAndHudTranslationHook {
      * groups wrapped multi-line prose sentences via [MultiLineCohesionPlanner], translates each
      * sentence as a whole, and maps each sidebar line back to its smoothly re-split Chinese slice.
      */
-    fun translateScoreboardTeamComponent(original: MutableComponent?): MutableComponent? {
+    @JvmOverloads
+    fun translateScoreboardTeamComponent(
+        original: MutableComponent?,
+        hasTeam: Boolean = true,
+    ): MutableComponent? {
         InboundChatHook.syncChatAltPeek()
         if (original == null) return null
-        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return original
+        if (reentrancyGuard.get()) return original
+        val showTranslated = ClientSessionRuntime.shouldDisplayTranslation()
 
         reentrancyGuard.set(true)
+        var allowedToTranslate = hasTeam
         try {
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
             val now = System.currentTimeMillis()
-            if (!boundary.isDormant && now - lastSidebarPlanMs >= 120L) {
+            if (now - lastSidebarPlanMs >= 120L || (!hasTeam && activeSidebarRawKeys.isEmpty())) {
                 lastSidebarPlanMs = now
                 refreshSidebarCohesionMap(boundary)
             }
 
+            val rawKey = original.string.trim()
+            if (!hasTeam) {
+                // Only translate teamless `formatNameForTeam(null, ...)` entries that belong to the active sidebar
+                // (e.g. Minecraft 1.20.3+ `PlayerScoreEntry.display` lines on Wynncraft), never real player nametags!
+                if (rawKey.isEmpty() || rawKey !in activeSidebarRawKeys) {
+                    return original
+                }
+                allowedToTranslate = true
+            }
+
             val cohesiveMap = sidebarCohesiveLineMap
-            if (cohesiveMap.isNotEmpty()) {
-                val rawKey = original.string.trim()
+            if (showTranslated && cohesiveMap.isNotEmpty()) {
                 val cohesiveSlice = cohesiveMap[rawKey]
                 if (cohesiveSlice != null) {
                     val baseStyle = extractPrimaryStyle(original)
@@ -391,7 +476,12 @@ object WorldAndHudTranslationHook {
             reentrancyGuard.set(false)
         }
 
-        return translateMutableFrameComponent(original, TextImportance.EPHEMERAL_HUD)
+        if (!allowedToTranslate) return original
+        return translateMutableFrameComponent(
+            original,
+            TextImportance.EPHEMERAL_HUD,
+            McComponentLayoutGuard.Surface.SCOREBOARD,
+        )
     }
 
     private fun refreshSidebarCohesionMap(boundary: dev.vibetranslate.core.boundary.TranslationBoundary) {
@@ -402,6 +492,7 @@ object WorldAndHudTranslationHook {
         //? if >=1.21.1 {
         val objective = scoreboard.getDisplayObjective(DisplaySlot.SIDEBAR) ?: run {
             sidebarCohesiveLineMap = emptyMap()
+            activeSidebarRawKeys = emptySet()
             return
         }
         val orderedEntries = scoreboard.listPlayerScores(objective)
@@ -416,6 +507,7 @@ object WorldAndHudTranslationHook {
         //? if <=1.20.1 {
         /*val objective = scoreboard.getDisplayObjective(1) ?: run {
             sidebarCohesiveLineMap = emptyMap()
+            activeSidebarRawKeys = emptySet()
             return
         }
         val orderedEntries = scoreboard.getPlayerScores(objective)
@@ -428,12 +520,14 @@ object WorldAndHudTranslationHook {
         }
         *///?}
 
-        if (rawComponents.size < 2) {
+        val plainLines = rawComponents.map { it.string }
+        activeSidebarRawKeys = plainLines.mapNotNull { line -> line.trim().takeIf { it.isNotEmpty() } }.toSet()
+
+        if (rawComponents.size < 2 || boundary.isDormant) {
             sidebarCohesiveLineMap = emptyMap()
             return
         }
 
-        val plainLines = rawComponents.map { it.string }
         val groups = MultiLineCohesionPlanner.planGroups(plainLines)
         val newMap = HashMap<String, String>()
 
@@ -476,7 +570,8 @@ object WorldAndHudTranslationHook {
      */
     fun translateSignBlock(signInvalidator: SignCacheInvalidator, rawLines: Array<Component>?): Array<Component>? {
         if (rawLines.isNullOrEmpty()) return rawLines
-        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return rawLines
+        if (reentrancyGuard.get()) return rawLines
+        val showTranslated = ClientSessionRuntime.shouldDisplayTranslation()
 
         reentrancyGuard.set(true)
         try {
@@ -504,7 +599,7 @@ object WorldAndHudTranslationHook {
                                 }
                             },
                         )
-                        if (res is TranslationCoordinator.SyncResolution.Hit) {
+                        if (showTranslated && res is TranslationCoordinator.SyncResolution.Hit) {
                             val slices = MultiLineCohesionPlanner.splitTranslatedAcrossLines(
                                 translated = res.translated,
                                 lineWeights = group.lineWeights,
@@ -543,13 +638,13 @@ object WorldAndHudTranslationHook {
                             }
                         },
                     )
-                    if (res is TranslationCoordinator.SyncResolution.Hit) {
+                    if (showTranslated && res is TranslationCoordinator.SyncResolution.Hit) {
                         if (modified == null) modified = rawLines.copyOf()
                         modified[idx] = McComponentAstBridge.fromAstNode(res.translated).also { logE2eOnce("Sign", it) }
                     }
                 }
             }
-            return modified ?: rawLines
+            return if (showTranslated) (modified ?: rawLines) else rawLines
         } catch (t: Throwable) {
             ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.SignBlock", t)
             return rawLines
@@ -576,7 +671,8 @@ object WorldAndHudTranslationHook {
      */
     fun translateSignLine(signInvalidator: SignCacheInvalidator, line: Component?): Component? {
         if (line == null) return null
-        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return line
+        if (reentrancyGuard.get()) return line
+        val showTranslated = ClientSessionRuntime.shouldDisplayTranslation()
 
         reentrancyGuard.set(true)
         try {
@@ -599,7 +695,7 @@ object WorldAndHudTranslationHook {
                     }
                 },
             )
-            return if (res is TranslationCoordinator.SyncResolution.Hit) {
+            return if (showTranslated && res is TranslationCoordinator.SyncResolution.Hit) {
                 McComponentAstBridge.fromAstNode(res.translated).also { logE2eOnce("Sign", it) }
             } else {
                 line
@@ -612,20 +708,31 @@ object WorldAndHudTranslationHook {
         }
     }
 
+    fun maybeBoostPendingTextDisplay(invalidator: TextDisplayCacheInvalidator): Boolean {
+        val displayEntity = invalidator as? Entity ?: return false
+        return computeEntityGazePriority(displayEntity) >= MicroBatchScheduler.PRIORITY_URGENT
+    }
+
     /**
      * 3D `Display.TextDisplay` hologram translator with `clientDisplayCache` invalidation.
      */
     fun translateTextDisplay(invalidator: TextDisplayCacheInvalidator, text: Component?): Component? {
         if (text == null) return null
-        (invalidator as? net.minecraft.world.entity.Entity)?.let { ent ->
+        val displayEntity = invalidator as? Entity
+        displayEntity?.let { ent ->
             if (text.string.isNotBlank()) {
                 recentRawTextDisplays[ent.id] = TimedComponent(text, System.currentTimeMillis())
             }
         }
-        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return text
+        if (reentrancyGuard.get()) return text
+        val showTranslated = ClientSessionRuntime.shouldDisplayTranslation()
+        val gazePriority = computeEntityGazePriority(displayEntity)
 
         reentrancyGuard.set(true)
         try {
+            if (McComponentLayoutGuard.inspect(text, McComponentLayoutGuard.Surface.WORLD_TEXT) != McComponentLayoutGuard.LayoutVerdict.SAFE) {
+                return text
+            }
             val boundary = ClientSessionRuntime.activeDynamicBoundary()
             val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(text)
             if (boundary.isDormant && !isServerAuthored) return text
@@ -639,13 +746,15 @@ object WorldAndHudTranslationHook {
                 gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                 importance = TextImportance.STANDARD_UI,
                 allowBoundaryProbing = isServerAuthored,
+                priority = gazePriority,
                 onAstReady = {
                     Minecraft.getInstance().execute {
                         invalidator.`vibetranslate$invalidateDisplayCache`()
                     }
                 },
             )
-            return if (res is TranslationCoordinator.SyncResolution.Hit) {
+            invalidator.`vibetranslate$markDisplayPending`(res is TranslationCoordinator.SyncResolution.MissPending)
+            return if (showTranslated && res is TranslationCoordinator.SyncResolution.Hit) {
                 McComponentAstBridge.fromAstNode(res.translated).also { logE2eOnce("TextDisplay", it) }
             } else {
                 text
@@ -664,7 +773,8 @@ object WorldAndHudTranslationHook {
      */
     fun translateBookPageComponent(page: Component?): Component? {
         if (page == null) return null
-        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return page
+        if (reentrancyGuard.get()) return page
+        val showTranslated = ClientSessionRuntime.shouldDisplayTranslation()
 
         reentrancyGuard.set(true)
         try {
@@ -687,7 +797,7 @@ object WorldAndHudTranslationHook {
                     }
                 },
             )
-            return if (res is TranslationCoordinator.SyncResolution.Hit) {
+            return if (showTranslated && res is TranslationCoordinator.SyncResolution.Hit) {
                 McComponentAstBridge.fromAstNode(res.translated)
             } else {
                 page
@@ -705,7 +815,8 @@ object WorldAndHudTranslationHook {
      */
     fun translateBookPageFormatted(page: FormattedText?): FormattedText? {
         if (page == null) return null
-        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return page
+        if (reentrancyGuard.get()) return page
+        val showTranslated = ClientSessionRuntime.shouldDisplayTranslation()
 
         reentrancyGuard.set(true)
         try {
@@ -728,7 +839,7 @@ object WorldAndHudTranslationHook {
                     }
                 },
             )
-            return if (res is TranslationCoordinator.SyncResolution.Hit) {
+            return if (showTranslated && res is TranslationCoordinator.SyncResolution.Hit) {
                 McComponentAstBridge.fromAstNode(res.translated)
             } else {
                 page
@@ -745,6 +856,13 @@ object WorldAndHudTranslationHook {
      * Event-driven HUD setter hook for ActionBar (`setOverlayMessage`), `setTitle`, and `setSubtitle`.
      */
     fun onHudSetOverlayMessage(hudMutator: HudOverlayMutator, message: Component?): Component? {
+        val layoutSafe = message == null ||
+            McComponentLayoutGuard.inspect(message, McComponentLayoutGuard.Surface.ACTION_BAR) == McComponentLayoutGuard.LayoutVerdict.SAFE
+        if (!layoutSafe) {
+            HudCompanionOverlay.onLayoutGuardedHud(McComponentLayoutGuard.Surface.ACTION_BAR, message)
+            return message
+        }
+        HudCompanionOverlay.clearIfActive(McComponentLayoutGuard.Surface.ACTION_BAR)
         if (message != null && message.string.isNotBlank()) {
             recentRawActionBar = TimedComponent(message, System.currentTimeMillis())
             recordRecentEphemeral("动作栏", message)
@@ -757,6 +875,13 @@ object WorldAndHudTranslationHook {
     }
 
     fun onHudSetTitle(hudMutator: HudOverlayMutator, title: Component?): Component? {
+        val layoutSafe = title == null ||
+            McComponentLayoutGuard.inspect(title, McComponentLayoutGuard.Surface.TITLE) == McComponentLayoutGuard.LayoutVerdict.SAFE
+        if (!layoutSafe) {
+            HudCompanionOverlay.onLayoutGuardedHud(McComponentLayoutGuard.Surface.TITLE, title)
+            return title
+        }
+        HudCompanionOverlay.clearIfActive(McComponentLayoutGuard.Surface.TITLE)
         if (title != null && title.string.isNotBlank()) {
             recentRawTitle = TimedComponent(title, System.currentTimeMillis())
             recordRecentEphemeral("标题", title)
@@ -769,6 +894,13 @@ object WorldAndHudTranslationHook {
     }
 
     fun onHudSetSubtitle(hudMutator: HudOverlayMutator, subtitle: Component?): Component? {
+        val layoutSafe = subtitle == null ||
+            McComponentLayoutGuard.inspect(subtitle, McComponentLayoutGuard.Surface.SUBTITLE) == McComponentLayoutGuard.LayoutVerdict.SAFE
+        if (!layoutSafe) {
+            HudCompanionOverlay.onLayoutGuardedHud(McComponentLayoutGuard.Surface.SUBTITLE, subtitle)
+            return subtitle
+        }
+        HudCompanionOverlay.clearIfActive(McComponentLayoutGuard.Surface.SUBTITLE)
         if (subtitle != null && subtitle.string.isNotBlank()) {
             recentRawSubtitle = TimedComponent(subtitle, System.currentTimeMillis())
             recordRecentEphemeral("副标题", subtitle)
@@ -786,7 +918,8 @@ object WorldAndHudTranslationHook {
         applyAsync: (Component, Component) -> Unit,
     ): Component? {
         if (original == null) return null
-        if (reentrancyGuard.get() || PlatformInputBridge.isAltDown()) return original
+        if (reentrancyGuard.get()) return original
+        val showTranslated = ClientSessionRuntime.shouldDisplayTranslation()
 
         reentrancyGuard.set(true)
         try {
@@ -805,19 +938,18 @@ object WorldAndHudTranslationHook {
                 allowBoundaryProbing = isServerAuthored,
                 onAstReady = { translatedAst ->
                     Minecraft.getInstance().execute {
-                        if (!PlatformInputBridge.isAltDown()) {
-                            val built = McComponentAstBridge.fromAstNode(translatedAst)
-                            logE2eOnce("TitleOrActionBar", built)
-                            applyAsync(original, built)
-                        }
+                        val built = McComponentAstBridge.fromAstNode(translatedAst)
+                        logE2eOnce("TitleOrActionBar", built)
+                        applyAsync(original, built)
                     }
                 },
             )
-            return if (res is TranslationCoordinator.SyncResolution.Hit) {
-                McComponentAstBridge.fromAstNode(res.translated).also { logE2eOnce("FrameHUD", it) }
-            } else {
-                original
+            if (res is TranslationCoordinator.SyncResolution.Hit) {
+                val built = McComponentAstBridge.fromAstNode(res.translated).also { logE2eOnce("FrameHUD", it) }
+                applyAsync(original, built)
+                return if (showTranslated) built else original
             }
+            return original
         } catch (t: Throwable) {
             ClientSessionRuntime.recordHookErrorSafely("WorldAndHud.HudOverlay", t)
             return original

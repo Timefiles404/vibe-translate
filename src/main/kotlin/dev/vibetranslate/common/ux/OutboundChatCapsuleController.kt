@@ -758,11 +758,14 @@ object OutboundChatCapsuleController {
 
                 // Right-side confidence/state pill + shortcut chip
                 val jevProb = palette.jevScoreFor(entry.id)
+                val currentAltMode = ClientSessionRuntime.uxPreferences.altDisplayMode
                 val stateTag: Pair<String, Int>? = when {
                     jevProb != null -> "${(jevProb * 100).toInt()}%" to 0xFFD8B4FE.toInt()
                     entry.id == SplashCommandId.POLICY_ALWAYS && currentPolicy == OutboundPolicy.ALWAYS -> "●" to 0xFF4ADE80.toInt()
                     entry.id == SplashCommandId.POLICY_CONTEXTUAL && currentPolicy == OutboundPolicy.CONTEXTUAL -> "●" to 0xFF4ADE80.toInt()
                     entry.id == SplashCommandId.POLICY_NEVER && currentPolicy == OutboundPolicy.NEVER -> "●" to 0xFF4ADE80.toInt()
+                    entry.id == SplashCommandId.ALT_PEEK_ORIGINAL && currentAltMode == dev.vibetranslate.core.ux.AltDisplayMode.DEFAULT_TRANSLATED_ALT_ORIGINAL -> "●" to 0xFF4ADE80.toInt()
+                    entry.id == SplashCommandId.ALT_PEEK_TRANSLATION && currentAltMode == dev.vibetranslate.core.ux.AltDisplayMode.DEFAULT_ORIGINAL_ALT_TRANSLATED -> "●" to 0xFF4ADE80.toInt()
                     entry.id == SplashCommandId.TOGGLE_P2P -> if (p2pOn) "ON" to 0xFF4ADE80.toInt() else "OFF" to 0xFF64748B.toInt()
                     entry.id == SplashCommandId.TOGGLE_TRACE -> if (traceOn) "ON" to 0xFF4ADE80.toInt() else "OFF" to 0xFF64748B.toInt()
                     entry.id == SplashCommandId.DEV_PANEL && ClientSessionRuntime.developerModeEnabled -> "DEV" to 0xFFFBBF24.toInt()
@@ -839,6 +842,7 @@ object OutboundChatCapsuleController {
         val ctx = CommandIntentContext(
             userQuery = query,
             currentPolicy = boundary.outboundPolicy.name.lowercase(),
+            altDisplayMode = ClientSessionRuntime.uxPreferences.altDisplayMode.name.lowercase(),
             p2pEnabled = ClientSessionRuntime.p2pMesh.isEnabled,
             traceEnabled = ClientSessionRuntime.diagnostics.liveTraceEnabled,
             jevConnected = hasJev,
@@ -961,6 +965,25 @@ object OutboundChatCapsuleController {
             }
             SplashCommandId.POLICY_NEVER -> {
                 applyPolicySelection(screen, inputBox, OutboundPolicy.NEVER)
+            }
+            SplashCommandId.ALT_PEEK_ORIGINAL -> {
+                val cur = ClientSessionRuntime.uxPreferences
+                ClientSessionRuntime.updateUxPreferences(
+                    cur.copy(altDisplayMode = dev.vibetranslate.core.ux.AltDisplayMode.DEFAULT_TRANSLATED_ALT_ORIGINAL),
+                )
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 已切换为「默认译文 · 按住 Alt 看原文」模式。").withStyle(ChatFormatting.AQUA),
+                )
+            }
+            SplashCommandId.ALT_PEEK_TRANSLATION -> {
+                val cur = ClientSessionRuntime.uxPreferences
+                ClientSessionRuntime.updateUxPreferences(
+                    cur.copy(altDisplayMode = dev.vibetranslate.core.ux.AltDisplayMode.DEFAULT_ORIGINAL_ALT_TRANSLATED),
+                )
+                InboundChatHook.postInternalSystemNotice(
+                    Component.literal("[Vibe] 已切换为「默认原文 · 按住 Alt 看译文」模式（聊天原文可直接拖拽划词标注，双按 Alt 逻辑不变）。")
+                        .withStyle(ChatFormatting.AQUA),
+                )
             }
             SplashCommandId.LOGIN_TOKENDANCE -> {
                 startPkceUpgradeFlow(AuthProviderId.TOKENDANCE)

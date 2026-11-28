@@ -14,6 +14,7 @@ import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.Font
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
+import net.minecraft.util.FormattedCharSequence
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.level.block.entity.HangingSignBlockEntity
 import net.minecraft.world.level.block.entity.SignBlockEntity
@@ -117,6 +118,11 @@ object HudAltInspectController {
         *///?}
     }
 
+    internal fun isInspectScreenOpen(): Boolean {
+        val mc = Minecraft.getInstance() ?: return false
+        return currentScreen(mc) is HudAltInspectScreen
+    }
+
     internal fun markDismissedManually() {
         suppressUntilAltRelease = true
         secondPressActive = false
@@ -158,6 +164,7 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
     override fun removed() {
         super.removed()
         InlineAnnotationOverlay.onScreenClosed()
+        HudCompanionOverlay.onFreezeScreenClosed()
     }
 
     // 100% transparent — never darken or blur the live game world!
@@ -178,6 +185,19 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
 
                 override fun drawText(font: Font, text: Component, x: Int, y: Int, argb: Int) {
                     graphics.text(font, text, x, y, argb)
+                }
+            },
+            companionPainter = object : HudCompanionOverlay.CompanionPainter {
+                override fun fillRect(x1: Int, y1: Int, x2: Int, y2: Int, argb: Int) {
+                    graphics.fill(x1, y1, x2, y2, argb)
+                }
+
+                override fun drawText(font: Font, text: Component, x: Int, y: Int, argb: Int) {
+                    graphics.text(font, text, x, y, argb)
+                }
+
+                override fun drawSequence(font: Font, seq: FormattedCharSequence, x: Int, y: Int, argb: Int) {
+                    graphics.text(font, seq, x, y, argb)
                 }
             },
         )
@@ -211,14 +231,28 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
                     graphics.drawString(font, text, x, y, argb)
                 }
             },
+            companionPainter = object : HudCompanionOverlay.CompanionPainter {
+                override fun fillRect(x1: Int, y1: Int, x2: Int, y2: Int, argb: Int) {
+                    graphics.fill(x1, y1, x2, y2, argb)
+                }
+
+                override fun drawText(font: Font, text: Component, x: Int, y: Int, argb: Int) {
+                    graphics.drawString(font, text, x, y, argb)
+                }
+
+                override fun drawSequence(font: Font, seq: FormattedCharSequence, x: Int, y: Int, argb: Int) {
+                    graphics.drawString(font, seq, x, y, argb)
+                }
+            },
         )
     }
     *///?}
 
     //? if >=1.21.11 {
     override fun mouseClicked(event: MouseButtonEvent, doubleClick: Boolean): Boolean {
+        if (HudCompanionOverlay.onFreezeMouseClicked(event.x(), event.y(), event.button())) return true
         if (InlineAnnotationOverlay.onMouseClicked(event.x(), event.y(), event.button())) return true
-        if (event.button() == 1 && !InlineAnnotationOverlay.isKeepOriginalPeekActive()) {
+        if (event.button() == 1 && !InlineAnnotationOverlay.isKeepOriginalPeekActive() && !HudCompanionOverlay.isInteractingInFreeze()) {
             dismissImmediately()
             return true
         }
@@ -226,11 +260,13 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
     }
 
     override fun mouseDragged(event: MouseButtonEvent, dragX: Double, dragY: Double): Boolean {
+        if (HudCompanionOverlay.onFreezeMouseDragged(event.x(), event.y(), event.button(), this.width, this.height)) return true
         if (InlineAnnotationOverlay.onMouseDragged(event.x(), event.y(), event.button())) return true
         return super.mouseDragged(event, dragX, dragY)
     }
 
     override fun mouseReleased(event: MouseButtonEvent): Boolean {
+        if (HudCompanionOverlay.onFreezeMouseReleased(event.x(), event.y(), event.button(), this.width, this.height)) return true
         if (InlineAnnotationOverlay.onMouseReleased(event.x(), event.y(), event.button())) return true
         return super.mouseReleased(event)
     }
@@ -249,8 +285,9 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
 
     //? if <=1.21.4 {
     /*override fun mouseClicked(mouseX: Double, mouseY: Double, button: Int): Boolean {
+        if (HudCompanionOverlay.onFreezeMouseClicked(mouseX, mouseY, button)) return true
         if (InlineAnnotationOverlay.onMouseClicked(mouseX, mouseY, button)) return true
-        if (button == 1 && !InlineAnnotationOverlay.isKeepOriginalPeekActive()) {
+        if (button == 1 && !InlineAnnotationOverlay.isKeepOriginalPeekActive() && !HudCompanionOverlay.isInteractingInFreeze()) {
             dismissImmediately()
             return true
         }
@@ -258,11 +295,13 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
     }
 
     override fun mouseDragged(mouseX: Double, mouseY: Double, button: Int, dragX: Double, dragY: Double): Boolean {
+        if (HudCompanionOverlay.onFreezeMouseDragged(mouseX, mouseY, button, this.width, this.height)) return true
         if (InlineAnnotationOverlay.onMouseDragged(mouseX, mouseY, button)) return true
         return super.mouseDragged(mouseX, mouseY, button, dragX, dragY)
     }
 
     override fun mouseReleased(mouseX: Double, mouseY: Double, button: Int): Boolean {
+        if (HudCompanionOverlay.onFreezeMouseReleased(mouseX, mouseY, button, this.width, this.height)) return true
         if (InlineAnnotationOverlay.onMouseReleased(mouseX, mouseY, button)) return true
         return super.mouseReleased(mouseX, mouseY, button)
     }
@@ -281,6 +320,10 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
     private fun handleKeyCode(keyCode: Int): Boolean {
         if (InlineAnnotationOverlay.onKeyPressed(keyCode)) return true
         if (keyCode == InputConstants.KEY_ESCAPE) {
+            if (HudCompanionOverlay.isTweakPopoverOpen()) {
+                HudCompanionOverlay.onFreezeScreenClosed()
+                return true
+            }
             dismissImmediately()
             return true
         }
@@ -299,7 +342,9 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
             HudAltInspectController.setCurrentScreen(mc, null)
             return true
         }
-        val keepOpen = PlatformInputBridge.isAltDown() || InlineAnnotationOverlay.isKeepOriginalPeekActive()
+        val keepOpen = PlatformInputBridge.isAltDown() ||
+            InlineAnnotationOverlay.isKeepOriginalPeekActive() ||
+            HudCompanionOverlay.isInteractingInFreeze()
         if (!keepOpen) {
             HudAltInspectController.setCurrentScreen(mc, null)
             return true
@@ -311,21 +356,24 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
         mouseX: Int,
         mouseY: Int,
         painter: InlineAnnotationOverlay.OverlayPainter,
+        companionPainter: HudCompanionOverlay.CompanionPainter,
     ) {
         val font = Minecraft.getInstance()?.font ?: return
 
         val countHint = if (capturedObjectCount == 0) {
-            "视野内未发现 3D 悬浮字或告示牌"
+            "无 3D 文本"
         } else {
-            "已贴合 $capturedObjectCount 处 3D 悬浮字/告示牌"
+            "$capturedObjectCount 处 3D 文本"
         }
-        val banner = Component.literal("✦ 3D 贴合划词 · $countHint · 直接在告示牌/悬浮字上拖选标注 · 松开 Alt 或 Esc 返回")
+        val banner = Component.literal("✦ 定格划词 · $countHint · 松开 Alt/Esc 返回")
             .withStyle(ChatFormatting.AQUA)
-        val bw = font.width(banner) + 14
-        val bx = ((this.width - bw) / 2).coerceAtLeast(4)
+        val rightReserve = HudCompanionOverlay.settingsPillReservedWidthPx(font)
+        val bw = font.width(banner) + 12
+        val maxRight = (this.width - rightReserve - 4).coerceAtLeast(bw + 4)
+        val bx = ((this.width - bw) / 2).coerceAtMost(maxRight - bw).coerceAtLeast(4)
         painter.fillRect(bx, 4, bx + bw, 16, 0xD80F172A.toInt())
         painter.fillRect(bx, 4, bx + bw, 5, 0xCC38E8C6.toInt())
-        painter.drawText(font, banner, bx + 7, 6, 0xFF7CE8FF.toInt())
+        painter.drawText(font, banner, bx + 6, 6, 0xFF7CE8FF.toInt())
 
         InlineAnnotationOverlay.renderPerspective3dOverlay(
             specs = perspectiveSpecs,
@@ -334,6 +382,14 @@ class HudAltInspectScreen : Screen(Component.literal("Vibe Translate · 3D 立�
             mouseX = mouseX,
             mouseY = mouseY,
             painter = painter,
+        )
+
+        HudCompanionOverlay.renderInFreezeInspect(
+            painter = companionPainter,
+            screenWidth = this.width,
+            screenHeight = this.height,
+            mouseX = mouseX,
+            mouseY = mouseY,
         )
     }
 

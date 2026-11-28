@@ -1,5 +1,6 @@
 package dev.vibetranslate.mixin;
 
+import dev.vibetranslate.common.bridge.McResourcePackFontRegistry;
 import dev.vibetranslate.common.hook.ClientLanguageHook;
 import java.util.List;
 import net.minecraft.client.resources.language.ClientLanguage;
@@ -20,6 +21,7 @@ public abstract class ClientLanguageMixin {
             CallbackInfoReturnable<ClientLanguage> cir
     ) {
         ClientLanguageHook.INSTANCE.clearDynamicOverrides();
+        McResourcePackFontRegistry.INSTANCE.onResourceReload();
     }
 
     @Inject(method = "getOrDefault", at = @At("RETURN"), cancellable = true)

@@ -2,10 +2,12 @@ package dev.vibetranslate.common.hook
 
 import dev.vibetranslate.common.VibeTranslateClient
 import dev.vibetranslate.common.bridge.McComponentAstBridge
+import dev.vibetranslate.common.bridge.McComponentLayoutGuard
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
 import dev.vibetranslate.common.ux.InlineAnnotationOverlay
 import dev.vibetranslate.core.model.TextImportance
+import dev.vibetranslate.core.pipeline.MicroBatchScheduler
 import dev.vibetranslate.core.pipeline.TranslationCoordinator
 import net.minecraft.client.Minecraft
 import net.minecraft.network.chat.Component
@@ -71,12 +73,12 @@ object InboundChatHook {
      * Costs a single volatile boolean comparison when `Alt` state has not changed.
      */
     fun syncChatAltPeek() {
-        val altNow = PlatformInputBridge.isAltDown() || InlineAnnotationOverlay.isKeepOriginalPeekActive()
-        if (altNow == lastAltPeekState) return
+        val showOriginalNow = !ClientSessionRuntime.shouldDisplayTranslation()
+        if (showOriginalNow == lastAltPeekState) return
         val mc = Minecraft.getInstance() ?: return
         if (!mc.isSameThread) return
 
-        lastAltPeekState = altNow
+        lastAltPeekState = showOriginalNow
         val chatBridge = resolveChatBridge(mc) ?: return
         if (trackedPairs.isEmpty()) return
 
@@ -85,13 +87,13 @@ object InboundChatHook {
 
         for (i in allMessages.indices) {
             val currentContent = allMessages[i].content()
-            val targetPair = if (altNow) {
+            val targetPair = if (showOriginalNow) {
                 trackedPairs.firstOrNull { it.translated === currentContent || it.translated == currentContent }
             } else {
                 trackedPairs.firstOrNull { it.original === currentContent || it.original == currentContent }
             }
             if (targetPair != null) {
-                val replacement = if (altNow) targetPair.original else targetPair.translated
+                val replacement = if (showOriginalNow) targetPair.original else targetPair.translated
                 if (replacement !== currentContent) {
                     allMessages[i] = rebuildGuiMessage(allMessages[i], replacement)
                     anySwapped = true
@@ -149,6 +151,9 @@ object InboundChatHook {
         }
 
         val boundary = ClientSessionRuntime.activeDynamicBoundary()
+        if (McComponentLayoutGuard.inspect(originalMessage, McComponentLayoutGuard.Surface.CHAT) != McComponentLayoutGuard.LayoutVerdict.SAFE) {
+            return
+        }
         val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(originalMessage)
         if (boundary.isDormant && !isServerAuthored) return
 
@@ -161,6 +166,7 @@ object InboundChatHook {
             gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
             importance = TextImportance.CHAT,
             allowBoundaryProbing = isServerAuthored,
+            priority = MicroBatchScheduler.PRIORITY_URGENT,
             onAstReady = { translatedAst ->
                 val mc = Minecraft.getInstance() ?: return@resolveAstOrEnqueue
                 mc.execute {
@@ -186,8 +192,9 @@ object InboundChatHook {
         }
         trackedPairs.addLast(ChatTranslationPair(original = targetOriginal, translated = translatedComponent))
 
-        // If the user is currently holding Alt (or annotating inline) to peek originals, keep original displayed until done.
-        if (PlatformInputBridge.isAltDown() || InlineAnnotationOverlay.isKeepOriginalPeekActive()) {
+        // If original text should currently be shown (Alt held in default mode, or non-Alt in Alt-peek-translation mode),
+        // keep original displayed until translation view becomes active.
+        if (!ClientSessionRuntime.shouldDisplayTranslation()) {
             lastAltPeekState = true
             return
         }
@@ -244,7 +251,7 @@ object InboundChatHook {
         }
         trackedPairs.addLast(ChatTranslationPair(original = original, translated = newTranslated))
 
-        if (PlatformInputBridge.isAltDown() || InlineAnnotationOverlay.isKeepOriginalPeekActive()) {
+        if (!ClientSessionRuntime.shouldDisplayTranslation()) {
             lastAltPeekState = true
             return
         }

@@ -1,8 +1,8 @@
 package dev.vibetranslate.mixin;
 
-import dev.vibetranslate.common.bridge.PlatformInputBridge;
 import dev.vibetranslate.common.hook.TextDisplayCacheInvalidator;
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook;
+import dev.vibetranslate.common.runtime.ClientSessionRuntime;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Display;
@@ -22,9 +22,25 @@ public abstract class TextDisplayMixin implements TextDisplayCacheInvalidator {
     @Unique
     private boolean vibetranslate$lastAltState = false;
 
+    @Unique
+    private boolean vibetranslate$awaitingTranslation = false;
+
+    @Unique
+    private boolean vibetranslate$gazeBoosted = false;
+
     @Override
     public void vibetranslate$invalidateDisplayCache() {
         this.clientDisplayCache = null;
+        this.vibetranslate$awaitingTranslation = false;
+        this.vibetranslate$gazeBoosted = false;
+    }
+
+    @Override
+    public void vibetranslate$markDisplayPending(boolean pending) {
+        this.vibetranslate$awaitingTranslation = pending;
+        if (!pending) {
+            this.vibetranslate$gazeBoosted = false;
+        }
     }
 
     @Inject(method = "cacheDisplay", at = @At("HEAD"))
@@ -33,10 +49,18 @@ public abstract class TextDisplayMixin implements TextDisplayCacheInvalidator {
             CallbackInfoReturnable<Display.TextDisplay.CachedInfo> cir
     ) {
         if (!Minecraft.getInstance().isSameThread()) return;
-        boolean altNow = PlatformInputBridge.INSTANCE.isAltDown();
-        if (altNow != this.vibetranslate$lastAltState) {
-            this.vibetranslate$lastAltState = altNow;
+        boolean showTranslated = ClientSessionRuntime.INSTANCE.shouldDisplayTranslation();
+        if (showTranslated != this.vibetranslate$lastAltState) {
+            this.vibetranslate$lastAltState = showTranslated;
             this.clientDisplayCache = null;
+            return;
+        }
+        // If this hologram was queued while behind the player, instantly promote it when player looks at it!
+        if (this.vibetranslate$awaitingTranslation && !this.vibetranslate$gazeBoosted && this.clientDisplayCache != null) {
+            if (WorldAndHudTranslationHook.INSTANCE.maybeBoostPendingTextDisplay(this)) {
+                this.vibetranslate$gazeBoosted = true;
+                this.clientDisplayCache = null;
+            }
         }
     }
 

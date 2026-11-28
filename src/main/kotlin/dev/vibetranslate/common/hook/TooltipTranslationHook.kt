@@ -1,9 +1,11 @@
 package dev.vibetranslate.common.hook
 
 import dev.vibetranslate.common.bridge.McComponentAstBridge
+import dev.vibetranslate.common.bridge.McComponentLayoutGuard
 import dev.vibetranslate.common.bridge.PlatformInputBridge
 import dev.vibetranslate.common.runtime.ClientSessionRuntime
 import dev.vibetranslate.core.model.TextImportance
+import dev.vibetranslate.core.pipeline.MicroBatchScheduler
 import dev.vibetranslate.core.pipeline.MultiLineCohesionPlanner
 import dev.vibetranslate.core.pipeline.TranslationCoordinator
 import net.minecraft.network.chat.Component
@@ -42,10 +44,7 @@ object TooltipTranslationHook {
         if (lines.isNullOrEmpty()) return lines
         if (reentrancyGuard.get() || forceRawPeek.get()) return lines
 
-        // Invisible Escape Hatch: Hold Alt -> 0ms untouched original text peek!
-        if (PlatformInputBridge.isAltDown()) {
-            return lines
-        }
+        val showTranslated = ClientSessionRuntime.shouldDisplayTranslation()
 
         reentrancyGuard.set(true)
         try {
@@ -61,7 +60,7 @@ object TooltipTranslationHook {
                 (!cachedHadMiss || putRev == cachedPutRev) &&
                 cachedInputLines == lines
             ) {
-                return cachedOutputLines
+                return if (showTranslated) cachedOutputLines else lines
             }
 
             var modified: ArrayList<Component>? = null
@@ -69,8 +68,9 @@ object TooltipTranslationHook {
 
             // 1. Always translate line 0 (item title) via lossless AST
             val titleLine = lines[0]
+            val titleLayoutSafe = McComponentLayoutGuard.inspect(titleLine, McComponentLayoutGuard.Surface.TOOLTIP) == McComponentLayoutGuard.LayoutVerdict.SAFE
             val titleServerAuthored = McComponentAstBridge.containsServerAuthoredText(titleLine)
-            if (!boundary.isDormant || titleServerAuthored) {
+            if (titleLayoutSafe && (!boundary.isDormant || titleServerAuthored)) {
                 val res0 = ClientSessionRuntime.coordinator.resolveAstOrEnqueue(
                     boundary = boundary,
                     rootNode = McComponentAstBridge.toAstNode(titleLine),
@@ -79,6 +79,7 @@ object TooltipTranslationHook {
                     gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                     importance = TextImportance.STANDARD_UI,
                     allowBoundaryProbing = titleServerAuthored,
+                    priority = MicroBatchScheduler.PRIORITY_URGENT,
                     onAstReady = null,
                 )
                 if (res0 is TranslationCoordinator.SyncResolution.Hit) {
@@ -92,7 +93,7 @@ object TooltipTranslationHook {
             if (lines.size <= 1) {
                 val out = modified ?: lines
                 storeTooltipCache(lines, out, boundary.key.id, invRev, crowdVer, putRev, anyMissPending)
-                return out
+                return if (showTranslated) out else lines
             }
 
             // 2. Plan multi-line prose groups for lore lines (indices 1..lastIndex)
@@ -117,6 +118,7 @@ object TooltipTranslationHook {
                                 TextImportance.STANDARD_UI
                             },
                             allowBoundaryProbing = anyServerAuthored,
+                            priority = MicroBatchScheduler.PRIORITY_URGENT,
                             onTranslatedReady = null,
                         )
                         if (mergedRes is TranslationCoordinator.SyncResolution.Hit) {
@@ -143,6 +145,9 @@ object TooltipTranslationHook {
                 for (offset in 0 until group.lineCount) {
                     val loreIdx = group.startIndex + offset
                     val originalLine = loreSlice[loreIdx]
+                    if (McComponentLayoutGuard.inspect(originalLine, McComponentLayoutGuard.Surface.TOOLTIP) != McComponentLayoutGuard.LayoutVerdict.SAFE) {
+                        continue
+                    }
                     val isServerAuthored = McComponentAstBridge.containsServerAuthoredText(originalLine)
                     if (boundary.isDormant && !isServerAuthored) continue
 
@@ -160,6 +165,7 @@ object TooltipTranslationHook {
                         gradientAdapter = McComponentAstBridge.McStyleGradientAdapter,
                         importance = importance,
                         allowBoundaryProbing = isServerAuthored,
+                        priority = MicroBatchScheduler.PRIORITY_URGENT,
                         onAstReady = null,
                     )
                     if (resolution is TranslationCoordinator.SyncResolution.Hit) {
@@ -173,7 +179,7 @@ object TooltipTranslationHook {
 
             val out = modified ?: lines
             storeTooltipCache(lines, out, boundary.key.id, invRev, crowdVer, putRev, anyMissPending)
-            return out
+            return if (showTranslated) out else lines
         } catch (t: Throwable) {
             ClientSessionRuntime.recordHookErrorSafely("TooltipTranslationHook", t)
             return lines
@@ -202,6 +208,9 @@ object TooltipTranslationHook {
 
     private fun hasUniformSingleStyle(comp: Component): Boolean {
         val ast = McComponentAstBridge.toAstNode(comp)
+        if (ast.children.any { it.content is dev.vibetranslate.core.pipeline.ComponentAstProjector.NodeContent.ImmutableAtom }) {
+            return false
+        }
         val nonBlankChildren = ast.children.filter {
             val c = it.content
             c is dev.vibetranslate.core.pipeline.ComponentAstProjector.NodeContent.Text && c.value.isNotBlank()

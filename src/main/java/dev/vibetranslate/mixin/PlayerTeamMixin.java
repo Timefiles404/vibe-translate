@@ -21,9 +21,12 @@ public abstract class PlayerTeamMixin {
             Component playerName,
             CallbackInfoReturnable<MutableComponent> cir
     ) {
-        if (team == null || !Minecraft.getInstance().isSameThread()) return;
+        if (!Minecraft.getInstance().isSameThread()) return;
         MutableComponent original = cir.getReturnValue();
-        MutableComponent translated = WorldAndHudTranslationHook.INSTANCE.translateScoreboardTeamComponent(original);
+        MutableComponent translated = WorldAndHudTranslationHook.INSTANCE.translateScoreboardTeamComponent(
+                original,
+                team != null
+        );
         if (translated != null && translated != original) {
             cir.setReturnValue(translated);
         }

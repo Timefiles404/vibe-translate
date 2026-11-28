@@ -1,5 +1,6 @@
 package dev.vibetranslate.mixin;
 
+import dev.vibetranslate.common.bridge.McComponentLayoutGuard;
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook;
 import dev.vibetranslate.core.model.TextImportance;
 import net.minecraft.client.Minecraft;
@@ -19,7 +20,8 @@ public abstract class ScoreboardObjectiveMixin {
         Component original = cir.getReturnValue();
         Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
                 original,
-                TextImportance.EPHEMERAL_HUD
+                TextImportance.EPHEMERAL_HUD,
+                McComponentLayoutGuard.Surface.SCOREBOARD
         );
         if (translated != null && translated != original) {
             cir.setReturnValue(translated);

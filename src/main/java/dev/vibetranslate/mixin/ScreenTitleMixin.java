@@ -1,8 +1,9 @@
 package dev.vibetranslate.mixin;
 
-import dev.vibetranslate.common.bridge.PlatformInputBridge;
+import dev.vibetranslate.common.bridge.McComponentLayoutGuard;
 import dev.vibetranslate.common.hook.ScreenTitleSyncAccess;
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook;
+import dev.vibetranslate.common.runtime.ClientSessionRuntime;
 import dev.vibetranslate.core.model.TextImportance;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
@@ -33,15 +34,12 @@ public abstract class ScreenTitleMixin implements ScreenTitleSyncAccess {
         if (this.vibetranslate$rawOriginalTitle == null) {
             this.vibetranslate$rawOriginalTitle = this.title;
         }
-        if (PlatformInputBridge.INSTANCE.isAltDown()) {
-            this.title = this.vibetranslate$rawOriginalTitle;
-        } else {
-            Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
-                    this.vibetranslate$rawOriginalTitle,
-                    TextImportance.STANDARD_UI
-            );
-            this.title = translated != null ? translated : this.vibetranslate$rawOriginalTitle;
-        }
+        Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
+                this.vibetranslate$rawOriginalTitle,
+                TextImportance.STANDARD_UI,
+                McComponentLayoutGuard.Surface.SCREEN_TITLE
+        );
+        this.title = translated != null ? translated : this.vibetranslate$rawOriginalTitle;
     }
 
     @Inject(method = "getTitle", at = @At("RETURN"), cancellable = true)
@@ -50,16 +48,16 @@ public abstract class ScreenTitleMixin implements ScreenTitleSyncAccess {
         Component current = this.vibetranslate$rawOriginalTitle != null
                 ? this.vibetranslate$rawOriginalTitle
                 : cir.getReturnValue();
-        if (current == null || PlatformInputBridge.INSTANCE.isAltDown()) {
-            if (current != null) cir.setReturnValue(current);
-            return;
-        }
+        if (current == null) return;
         Component translated = WorldAndHudTranslationHook.INSTANCE.translateFrameComponent(
                 current,
-                TextImportance.STANDARD_UI
+                TextImportance.STANDARD_UI,
+                McComponentLayoutGuard.Surface.SCREEN_TITLE
         );
         if (translated != null && translated != current) {
             cir.setReturnValue(translated);
+        } else if (this.vibetranslate$rawOriginalTitle != null && !ClientSessionRuntime.INSTANCE.shouldDisplayTranslation()) {
+            cir.setReturnValue(current);
         }
     }
 }

@@ -1,7 +1,7 @@
 package dev.vibetranslate.mixin;
 
-import dev.vibetranslate.common.bridge.PlatformInputBridge;
 import dev.vibetranslate.common.hook.WorldAndHudTranslationHook;
+import dev.vibetranslate.common.runtime.ClientSessionRuntime;
 import net.minecraft.client.gui.screens.inventory.BookViewScreen;
 //? if >=26.2 {
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -38,10 +38,10 @@ public abstract class BookViewScreenMixin {
     @Unique
     private void vibetranslate$syncPageInvalidation() {
         long rev = WorldAndHudTranslationHook.INSTANCE.currentBookRefreshRevision();
-        boolean altNow = PlatformInputBridge.INSTANCE.isAltDown();
-        if (rev != this.vibetranslate$lastBookRevision || altNow != this.vibetranslate$lastAltState) {
+        boolean showTranslated = ClientSessionRuntime.INSTANCE.shouldDisplayTranslation();
+        if (rev != this.vibetranslate$lastBookRevision || showTranslated != this.vibetranslate$lastAltState) {
             this.vibetranslate$lastBookRevision = rev;
-            this.vibetranslate$lastAltState = altNow;
+            this.vibetranslate$lastAltState = showTranslated;
             this.cachedPage = -1;
         }
     }
