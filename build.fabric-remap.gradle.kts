@@ -36,8 +36,11 @@ repositories {
 
 // Fabric Loom 1.18+ injects sponge-mixin 0.17.4+ whose @Redirect/@ModifyVariable `at` attribute
 // was broadened to At[] (ArrayList), which crashes MixinExtras 0.5.0 on Fabric Loader 0.16-0.18.x.
-// Compiling against 0.17.0 emits the single-AnnotationNode `at` ABI compatible with all loaders (0.16..0.20+).
-configurations.configureEach {
+// Compiling against 0.17.0 emits the single-AnnotationNode `at` ABI compatible with all loaders (0.16..0.20+)
+// while keeping Fabric Loader's own runtime sponge-mixin intact for `runClient`/`runServer`.
+configurations.matching {
+    it.name.contains("compile", ignoreCase = true) || it.name.contains("annotationProcessor", ignoreCase = true)
+}.configureEach {
     resolutionStrategy.force("net.fabricmc:sponge-mixin:0.17.0+mixin.0.8.7")
 }
 
