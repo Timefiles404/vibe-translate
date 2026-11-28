@@ -261,9 +261,35 @@ object FancyFontNormalizer {
         return false
     }
 
-    private fun isNegativeSpaceControl(cp: Int): Boolean {
+    fun isNegativeSpaceControl(cp: Int): Boolean {
         return cp in 0xF801..0xF82F ||
             cp in 0xC0000..0x10FFFF
+    }
+
+    fun isCustomTexturePua(cp: Int): Boolean {
+        return cp in 0xE000..0xF8FF || cp in 0xC0000..0x10FFFF
+    }
+
+    /**
+     * Identifies pure resource-pack spacing/offset fonts (e.g. `space:default`, `wynn:space`,
+     * `minecraft:space`, `negative_spaces`) whose glyphs only advance/rewind the horizontal cursor
+     * and must NEVER be classified as translatable text even when mapped to ASCII characters.
+     */
+    fun isSpacingOrOffsetFontId(fontId: String?): Boolean {
+        if (fontId.isNullOrBlank()) return false
+        val lower = fontId.lowercase()
+        val path = lower.substringAfter(':', lower)
+        val ns = lower.substringBefore(':', "")
+        return ns == "space" ||
+            ns == "spaces" ||
+            path == "space" ||
+            path == "spaces" ||
+            path.startsWith("space/") ||
+            path.endsWith("/space") ||
+            path.contains("negative_space") ||
+            path.contains("negativespace") ||
+            path.contains("pixel_shift") ||
+            path.contains("kerning")
     }
 
     private fun mapFancyCodePoint(cp: Int): String? {

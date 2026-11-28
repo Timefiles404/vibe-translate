@@ -79,6 +79,7 @@ data class QualityDecision(
 data class CommandIntentContext(
     val userQuery: String,
     val currentPolicy: String = "unset",
+    val altDisplayMode: String = "default_translated_alt_original",
     val p2pEnabled: Boolean = true,
     val traceEnabled: Boolean = false,
     val jevConnected: Boolean = false,

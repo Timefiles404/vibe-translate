@@ -51,17 +51,34 @@ class SessionEpochManager {
 }
 
 /**
- * 80-150ms sliding/tumbling micro-batch aggregator coalescing short strings by `(boundary, srcLang, tgtLang)`.
+ * Priority-aware sliding micro-batch aggregator coalescing short strings by `(boundary, srcLang, tgtLang)`.
+ *
+ * Key scheduling guarantees:
+ * - Crosshair-focused holograms, active Tooltips, Chat, and Companion HUD (`PRIORITY_URGENT = 100`)
+ *   flush rapidly (~25ms) and jump to the front of pending batches & dispatch slots.
+ * - Peripheral/distant world entities (`PRIORITY_LOW = 20`) are bounded behind higher-priority work
+ *   so 100 background holograms in a crowded town lobby NEVER starve the hologram you are looking at!
+ * - Turning your camera onto an already-queued hologram dynamically promotes its priority in-place.
  */
 class MicroBatchScheduler(
     private val scope: CoroutineScope,
     private val router: WaterfallTranslationRouter,
     private val windowMillis: Long = 100L,
     private val maxBatchSize: Int = 16,
+    private val maxConcurrentDispatches: Int = 3,
+    private val urgentWindowMillis: Long = 25L,
 ) {
+    companion object {
+        const val PRIORITY_URGENT: Int = 100
+        const val PRIORITY_HIGH: Int = 75
+        const val PRIORITY_NORMAL: Int = 50
+        const val PRIORITY_LOW: Int = 20
+    }
+
     init {
         require(windowMillis in 10L..1_000L) { "windowMillis out of bounds" }
         require(maxBatchSize >= 1) { "maxBatchSize must be >= 1" }
+        require(maxConcurrentDispatches >= 1) { "maxConcurrentDispatches must be >= 1" }
     }
 
     private data class BucketKey(
@@ -70,17 +87,36 @@ class MicroBatchScheduler(
         val targetLang: String,
     )
 
+    private class PendingEntry(
+        val template: String,
+        var priority: Int,
+        val seq: Long,
+        val deferred: CompletableDeferred<String>,
+    )
+
     private class PendingBucket(
         val archetype: BoundaryArchetype,
         val vibeTone: VibeTone,
-        val glossarySnapshot: Map<String, String>,
+        val glossarySnapshot: MutableMap<String, String>,
     ) {
-        val items = LinkedHashMap<String, CompletableDeferred<String>>() // template -> deferred
+        val items = LinkedHashMap<String, PendingEntry>()
         var timerJob: Job? = null
+        var timerIsUrgent: Boolean = false
+        var readyToDispatch: Boolean = false
     }
 
+    private class DispatchBatch(
+        val key: BucketKey,
+        val archetype: BoundaryArchetype,
+        val vibeTone: VibeTone,
+        val glossarySnapshot: Map<String, String>,
+        val entries: List<PendingEntry>,
+    )
+
     private val mutex = Mutex()
+    private val seqCounter = AtomicLong(0L)
     private val buckets = HashMap<BucketKey, PendingBucket>()
+    private var activeDispatches: Int = 0
 
     suspend fun enqueue(
         boundaryKey: BoundaryKey,
@@ -90,63 +126,188 @@ class MicroBatchScheduler(
         archetype: BoundaryArchetype = BoundaryArchetype.VANILLA_SURVIVAL,
         vibeTone: VibeTone = VibeTone.CASUAL_GAMER,
         glossaryHints: Map<String, String> = emptyMap(),
+        priority: Int = PRIORITY_NORMAL,
     ): String {
-        var batchToFlushNow: Pair<BucketKey, PendingBucket>? = null
+        val key = BucketKey(boundaryKey, Languages.normalize(sourceLang), Languages.normalize(targetLang))
         val deferred = mutex.withLock {
-            val key = BucketKey(boundaryKey, Languages.normalize(sourceLang), Languages.normalize(targetLang))
             val bucket = buckets.getOrPut(key) {
-                PendingBucket(archetype, vibeTone, glossaryHints)
+                PendingBucket(archetype, vibeTone, LinkedHashMap(glossaryHints))
             }
+            if (glossaryHints.isNotEmpty()) {
+                for ((k, v) in glossaryHints) {
+                    bucket.glossarySnapshot.putIfAbsent(k, v)
+                }
+            }
+
             val existing = bucket.items[normalizedTemplate]
             if (existing != null) {
-                return@withLock existing
+                if (priority > existing.priority) {
+                    existing.priority = priority
+                    maybeAccelerateBucketLocked(key, bucket, priority)
+                    pumpDispatchLocked()
+                }
+                return@withLock existing.deferred
             }
 
             val created = CompletableDeferred<String>()
-            bucket.items[normalizedTemplate] = created
+            bucket.items[normalizedTemplate] = PendingEntry(
+                template = normalizedTemplate,
+                priority = priority,
+                seq = seqCounter.incrementAndGet(),
+                deferred = created,
+            )
 
             if (bucket.items.size >= maxBatchSize) {
+                bucket.readyToDispatch = true
                 bucket.timerJob?.cancel(null)
-                buckets.remove(key)
-                batchToFlushNow = key to bucket
-            } else if (bucket.timerJob == null) {
-                bucket.timerJob = scope.launch {
-                    delay(windowMillis)
-                    val ready = mutex.withLock { buckets.remove(key) }
-                    if (ready != null) {
-                        dispatchBucket(key, ready)
-                    }
-                }
+                bucket.timerJob = null
+                bucket.timerIsUrgent = false
+            } else {
+                maybeAccelerateBucketLocked(key, bucket, priority)
             }
+            pumpDispatchLocked()
             created
-        }
-
-        batchToFlushNow?.let { (key, ready) ->
-            scope.launch { dispatchBucket(key, ready) }
         }
 
         return deferred.await()
     }
 
-    private suspend fun dispatchBucket(key: BucketKey, bucket: PendingBucket) {
-        val templates = bucket.items.keys.toList()
+    /**
+     * Dynamically promotes an already-pending template when the player turns their camera to look
+     * directly at an entity whose translation is still waiting in the queue!
+     */
+    fun boostPriority(
+        boundaryKey: BoundaryKey,
+        sourceLang: String,
+        targetLang: String,
+        normalizedTemplate: String,
+        newPriority: Int,
+    ) {
+        scope.launch {
+            mutex.withLock {
+                val key = BucketKey(boundaryKey, Languages.normalize(sourceLang), Languages.normalize(targetLang))
+                val bucket = buckets[key] ?: return@withLock
+                val entry = bucket.items[normalizedTemplate] ?: return@withLock
+                if (newPriority > entry.priority) {
+                    entry.priority = newPriority
+                    if (!bucket.readyToDispatch) {
+                        maybeAccelerateBucketLocked(key, bucket, newPriority)
+                    }
+                    pumpDispatchLocked()
+                }
+            }
+        }
+    }
+
+    private fun maybeAccelerateBucketLocked(key: BucketKey, bucket: PendingBucket, incomingPriority: Int) {
+        if (bucket.readyToDispatch) return
+        val isUrgent = incomingPriority >= PRIORITY_URGENT
+        val desiredDelay = if (isUrgent) minOf(windowMillis, urgentWindowMillis) else windowMillis
+        if (bucket.timerJob == null || (isUrgent && !bucket.timerIsUrgent)) {
+            bucket.timerJob?.cancel(null)
+            bucket.timerIsUrgent = isUrgent
+            bucket.timerJob = scope.launch {
+                delay(desiredDelay)
+                mutex.withLock {
+                    val live = buckets[key] ?: return@withLock
+                    live.timerJob = null
+                    live.timerIsUrgent = false
+                    live.readyToDispatch = true
+                    pumpDispatchLocked()
+                }
+            }
+        }
+    }
+
+    /**
+     * Just-in-time Top-K priority batch slicer: only slices a batch when a dispatch slot is actually
+     * free, so urgent looked-at holograms and newly promoted entries ALWAYS pack together into the
+     * very next dispatched batch ahead of low-priority background entities!
+     */
+    private fun pumpDispatchLocked() {
+        while (activeDispatches < maxConcurrentDispatches) {
+            var bestKey: BucketKey? = null
+            var bestBucket: PendingBucket? = null
+            var bestPriority = Int.MIN_VALUE
+            var bestMinSeq = Long.MAX_VALUE
+
+            for ((key, bucket) in buckets) {
+                if (bucket.items.isEmpty()) continue
+                if (!bucket.readyToDispatch && bucket.items.size < maxBatchSize) continue
+                var maxP = Int.MIN_VALUE
+                var minS = Long.MAX_VALUE
+                for (entry in bucket.items.values) {
+                    if (entry.priority > maxP) maxP = entry.priority
+                    if (entry.seq < minS) minS = entry.seq
+                }
+                if (maxP > bestPriority || (maxP == bestPriority && minS < bestMinSeq)) {
+                    bestPriority = maxP
+                    bestMinSeq = minS
+                    bestKey = key
+                    bestBucket = bucket
+                }
+            }
+
+            val chosenKey = bestKey ?: break
+            val chosenBucket = bestBucket ?: break
+            val sorted = chosenBucket.items.values.sortedWith(
+                compareByDescending<PendingEntry> { it.priority }.thenBy { it.seq },
+            )
+            val batchEntries = sorted.take(maxBatchSize)
+            for (e in batchEntries) {
+                chosenBucket.items.remove(e.template)
+            }
+            if (chosenBucket.items.isEmpty()) {
+                chosenBucket.timerJob?.cancel(null)
+                chosenBucket.timerJob = null
+                chosenBucket.timerIsUrgent = false
+                chosenBucket.readyToDispatch = false
+                buckets.remove(chosenKey)
+            } else {
+                // Keep remaining items ready if another full batch or already timed-out batch remains
+                chosenBucket.readyToDispatch = chosenBucket.readyToDispatch || chosenBucket.items.size >= maxBatchSize
+            }
+
+            val batch = DispatchBatch(
+                key = chosenKey,
+                archetype = chosenBucket.archetype,
+                vibeTone = chosenBucket.vibeTone,
+                glossarySnapshot = LinkedHashMap(chosenBucket.glossarySnapshot),
+                entries = batchEntries,
+            )
+            activeDispatches++
+            scope.launch {
+                try {
+                    dispatchBatch(batch)
+                } finally {
+                    mutex.withLock {
+                        activeDispatches--
+                        pumpDispatchLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun dispatchBatch(batch: DispatchBatch) {
+        val templates = batch.entries.map { it.template }
         if (templates.isEmpty()) return
         try {
             val outcome = router.translateBatch(
                 ProviderBatchRequest(
                     texts = templates,
-                    sourceLang = key.sourceLang,
-                    targetLang = key.targetLang,
-                    archetype = bucket.archetype,
-                    vibeTone = bucket.vibeTone,
-                    glossaryHints = bucket.glossarySnapshot,
+                    sourceLang = batch.key.sourceLang,
+                    targetLang = batch.key.targetLang,
+                    archetype = batch.archetype,
+                    vibeTone = batch.vibeTone,
+                    glossaryHints = batch.glossarySnapshot,
                 ),
             )
-            templates.forEachIndexed { idx, tpl ->
-                bucket.items[tpl]?.complete(outcome.translations[idx])
+            batch.entries.forEachIndexed { idx, entry ->
+                entry.deferred.complete(outcome.translations[idx])
             }
         } catch (t: Throwable) {
-            bucket.items.values.forEach { it.completeExceptionally(t) }
+            batch.entries.forEach { it.deferred.completeExceptionally(t) }
         }
     }
 }
@@ -188,6 +349,7 @@ class TranslationCoordinator(
         rawText: String,
         importance: TextImportance = TextImportance.STANDARD_UI,
         allowBoundaryProbing: Boolean = true,
+        priority: Int = MicroBatchScheduler.PRIORITY_NORMAL,
         onTranslatedReady: ((String) -> Unit)? = null,
     ): SyncResolution<String> {
         val targetLang = profiler.preferredLanguage()
@@ -381,12 +543,21 @@ class TranslationCoordinator(
                         cacheKey = cacheKey,
                         normalizedTemplate = normalized.template,
                         importance = importance,
+                        priority = priority,
                         waiterList = waiterList,
                     )
                 } finally {
                     inFlightWaiters.remove(cacheKey, waiterList)
                 }
             }
+        } else if (priority >= MicroBatchScheduler.PRIORITY_HIGH) {
+            batchScheduler.boostPriority(
+                boundaryKey = boundary.key,
+                sourceLang = cacheKey.sourceLang,
+                targetLang = cacheKey.targetLang,
+                normalizedTemplate = normalized.template,
+                newPriority = priority,
+            )
         }
 
         return SyncResolution.MissPending(rawText)
@@ -403,6 +574,7 @@ class TranslationCoordinator(
         gradientAdapter: ComponentAstProjector.GradientAdapter<S>? = null,
         importance: TextImportance = TextImportance.STANDARD_UI,
         allowBoundaryProbing: Boolean = true,
+        priority: Int = MicroBatchScheduler.PRIORITY_NORMAL,
         onAstReady: ((ComponentAstProjector.AstNode<S>) -> Unit)? = null,
     ): SyncResolution<ComponentAstProjector.AstNode<S>> {
         if (boundary.isDormant && !allowBoundaryProbing) return SyncResolution.Bypassed(rootNode)
@@ -418,6 +590,7 @@ class TranslationCoordinator(
                 rawText = projected.encodedText,
                 importance = importance,
                 allowBoundaryProbing = allowBoundaryProbing,
+                priority = priority,
                 onTranslatedReady = if (onAstReady != null) {
                     { translatedEncoded ->
                         onAstReady(ComponentAstProjector.reassemble(projected, translatedEncoded, gradientAdapter))
@@ -440,6 +613,7 @@ class TranslationCoordinator(
         cacheKey: TranslationCacheKey,
         normalizedTemplate: String,
         importance: TextImportance,
+        priority: Int,
         waiterList: CopyOnWriteArrayList<(String) -> Unit>,
     ) {
         val l2Store = l2StoreProvider(boundary.key)
@@ -479,6 +653,7 @@ class TranslationCoordinator(
                 archetype = boundary.archetype,
                 vibeTone = VibeTone.CASUAL_GAMER,
                 glossaryHints = glossaryHints,
+                priority = priority,
             )
         }.onFailure { err ->
             diagnostics?.recordEvent(

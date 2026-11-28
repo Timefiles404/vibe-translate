@@ -140,6 +140,8 @@ object JevQuestionBank {
                 "policy_always" to "The player wants all outgoing chat messages in this server to be automatically translated.",
                 "policy_contextual" to "The player wants smart or contextual automatic outgoing chat translation depending on conversation.",
                 "policy_never" to "The player wants to disable, turn off, or stop outgoing chat translation and send original text.",
+                "alt_peek_original" to "The player wants translated text displayed by default and holding Alt to peek original text.",
+                "alt_peek_translation" to "The player wants original text displayed by default and holding Alt to peek translated text on demand.",
                 "toggle_p2p" to "The player wants to enable or disable P2P shared glossary sync with other players on the server.",
                 "export_diag" to "The player wants to export diagnostics logs or a troubleshooting report file.",
                 "probe_net" to "The player wants to test network connectivity, proxy routing, or translation provider latency.",
@@ -159,6 +161,7 @@ object JevQuestionBank {
         state = buildJsonObject {
             put("user_query", ctx.userQuery)
             put("current_outbound_policy", ctx.currentPolicy)
+            put("alt_display_mode", ctx.altDisplayMode)
             put("p2p_sync_enabled", ctx.p2pEnabled)
             put("live_trace_enabled", ctx.traceEnabled)
             put("jev_connected", ctx.jevConnected)

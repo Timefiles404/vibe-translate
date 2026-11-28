@@ -119,4 +119,39 @@ class FancyFontNormalizerTest {
         assertTrue(groups[1].isMultiLine)
         assertEquals("All the signs here are showing garbled text.", groups[1].mergedText)
     }
+
+    @Test
+    fun `ast projector never collapses PUA-separated slots when translator reorders or drops markers`() {
+        val root = ComponentAstProjector.AstNode(
+            content = ComponentAstProjector.NodeContent.Text(""),
+            style = "root",
+            children = listOf(
+                ComponentAstProjector.AstNode(ComponentAstProjector.NodeContent.Text("\uE001"), "icon"),
+                ComponentAstProjector.AstNode(ComponentAstProjector.NodeContent.Text("Left-Click to select"), "hud"),
+                ComponentAstProjector.AstNode(ComponentAstProjector.NodeContent.Text("\uF808\uE002"), "icon"),
+                ComponentAstProjector.AstNode(ComponentAstProjector.NodeContent.Text("Scroll up/down to browse"), "hud"),
+            ),
+        )
+        val projected = ComponentAstProjector.project(root, "root") { _, c -> c }
+        assertEquals(2, projected.styleTable.size)
+
+        // Translator reordered markers (⟦1⟧ before ⟦0⟧): each slot MUST stay pinned beside its own icon
+        val reordered = ComponentAstProjector.reassemble(projected, "⟦1⟧上下滚动浏览⟦0⟧左键选择")
+        val rendered = reordered.children.joinToString("") { (it.content as ComponentAstProjector.NodeContent.Text).value }
+        assertEquals("\uE001左键选择\uF808\uE002上下滚动浏览", rendered)
+
+        // Translator dropped ⟦1⟧ across PUA separator: safely fall back to originalRoot unmodified!
+        val dropped = ComponentAstProjector.reassemble(projected, "⟦0⟧左键选择 上下滚动浏览")
+        assertSame(root, dropped)
+    }
+
+    @Test
+    fun `spacing font id detector recognizes common resource-pack cursor shift fonts`() {
+        assertTrue(FancyFontNormalizer.isSpacingOrOffsetFontId("space:default"))
+        assertTrue(FancyFontNormalizer.isSpacingOrOffsetFontId("wynn:space"))
+        assertTrue(FancyFontNormalizer.isSpacingOrOffsetFontId("minecraft:space/negative"))
+        assertTrue(FancyFontNormalizer.isSpacingOrOffsetFontId("itemsadder:negative_spaces"))
+        assertFalse(FancyFontNormalizer.isSpacingOrOffsetFontId("minecraft:default"))
+        assertFalse(FancyFontNormalizer.isSpacingOrOffsetFontId("wynn:banner/pill"))
+    }
 }

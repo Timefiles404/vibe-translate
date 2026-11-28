@@ -185,6 +185,17 @@ class LocalHeuristicDecisionEngine(
             "policy_never" to listOf("关闭翻译", "关翻译", "不要翻译", "不翻译", "停止翻译", "禁用翻译", "关掉翻译", "原文发", "disable", "turn off", "stop translat", "never"),
             "policy_always" to listOf("全部翻译", "总是翻译", "都翻译", "开启翻译", "打开翻译", "自动翻译", "always", "translate all"),
             "policy_contextual" to listOf("看情况", "自动判断", "智能翻译", "语境", "context", "smart", "auto"),
+            "alt_peek_translation" to listOf(
+                "默认原文", "平时原文", "平时看原文", "平时显示原文", "默认显示原文", "原文模式",
+                "alt看译文", "alt看翻译", "alt再看译文", "alt再看翻译", "alt才看译文", "alt才看翻译",
+                "alt才翻译", "alt翻译", "按alt翻译", "按住alt翻译", "alt显示翻译", "alt显示译文",
+                "peek translation", "hold alt to translate", "original by default",
+            ),
+            "alt_peek_original" to listOf(
+                "默认译文", "默认翻译", "默认显示翻译", "默认显示译文", "平时翻译", "平时看译文",
+                "alt看原文", "按alt看原文", "alt显示原文", "alt透视原文", "恢复默认",
+                "peek original", "translated by default",
+            ),
             "toggle_p2p" to listOf("p2p", "共享", "同步", "协作", "联机", "同伴", "share", "sync", "mesh"),
             "export_diag" to listOf("导出", "诊断", "日志", "报告", "报错", "bug", "export", "report", "log"),
             "probe_net" to listOf("探测", "测速", "延迟", "网络", "代理", "连通", "ping", "probe", "proxy", "network"),
@@ -199,9 +210,18 @@ class LocalHeuristicDecisionEngine(
 
         val scored = ArrayList<CommandIntentCandidate>()
         for ((actionKey, keywords) in rules) {
-            val hits = keywords.count { q.contains(it) }
+            var hits = keywords.count { q.contains(it) }
+            if (actionKey == "alt_peek_translation" && q.contains("alt") &&
+                (q.contains("看翻译") || q.contains("看译文") || q.contains("才翻译") || q.contains("再翻译"))
+            ) {
+                hits += 2
+            } else if (actionKey == "alt_peek_original" && q.contains("alt") &&
+                (q.contains("看原文") || q.contains("alt显示原文") || q.contains("透视"))
+            ) {
+                hits += 2
+            }
             if (hits > 0) {
-                val prob = (0.48 + hits * 0.18).coerceAtMost(0.92)
+                val prob = (0.48 + hits * 0.18).coerceAtMost(0.95)
                 scored.add(CommandIntentCandidate(actionKey, prob))
             }
         }

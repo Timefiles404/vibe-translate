@@ -20,7 +20,7 @@ object ComponentAstProjector {
     }
 
     sealed interface NodeContent {
-        data class Text(val value: String) : NodeContent
+        data class Text(val value: String, val originalText: String? = null) : NodeContent
         data class ImmutableAtom(val label: String, val payload: Any? = null) : NodeContent
     }
 
@@ -61,6 +61,7 @@ object ComponentAstProjector {
     )
 
     private val MARKER_REGEX = Regex("""⟦(\d+)⟧""")
+    private val CJK_BETWEEN_SPACES_REGEX = Regex("""([\u3000-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uFF01-\uFF0F\uFF1A-\uFF20])[ \t]+([\u3000-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uFF01-\uFF0F\uFF1A-\uFF20])""")
 
     fun <S> project(
         root: AstNode<S>,
@@ -213,18 +214,22 @@ object ComponentAstProjector {
     ): AstNode<S> {
         val isNaturalOrder = orderedTranslatedSlots.map { it.first } == projected.styleTable.indices.toList()
         val slotMap = orderedTranslatedSlots.toMap()
+        val hasStructuralFixedBetweenSlots = hasStructuralFixedPieceBetweenSlots(projected.pieces)
+        if (hasStructuralFixedBetweenSlots && slotMap.size != projected.styleTable.size) {
+            return projected.originalRoot
+        }
         val assembledChildren = mutableListOf<AstNode<S>>()
 
-        fun emitSlotNodes(slotIdx: Int, text: String, baseStyle: S) {
+        fun emitSlotNodes(slotIdx: Int, text: String, baseStyle: S, originalSlotText: String? = null) {
             val stops = projected.gradientTable[slotIdx]
             if (gradientAdapter != null && stops != null && stops.size >= 2 && text.isNotEmpty()) {
                 appendInterpolatedGradientNodes(assembledChildren, text, baseStyle, stops, gradientAdapter)
             } else {
-                assembledChildren.add(AstNode(NodeContent.Text(text), baseStyle))
+                assembledChildren.add(AstNode(NodeContent.Text(text, originalText = originalSlotText), baseStyle))
             }
         }
 
-        if (isNaturalOrder) {
+        if (isNaturalOrder || hasStructuralFixedBetweenSlots) {
             for (piece in projected.pieces) {
                 when (piece) {
                     is FlatPiece.FixedPiece -> {
@@ -233,7 +238,7 @@ object ComponentAstProjector {
                     is FlatPiece.TranslatableSlot -> {
                         val text = slotMap[piece.slotIndex] ?: piece.originalText
                         val adjustedText = preserveBoundarySpacing(piece.originalText, text)
-                        emitSlotNodes(piece.slotIndex, adjustedText, piece.effectiveStyle)
+                        emitSlotNodes(piece.slotIndex, adjustedText, piece.effectiveStyle, piece.originalText)
                     }
                 }
             }
@@ -301,7 +306,7 @@ object ComponentAstProjector {
 
     private fun preserveBoundarySpacing(original: String, translated: String): String {
         if (translated.isEmpty()) return translated
-        var out = translated
+        var out = normalizeCjkSpacing(translated)
         if (original.startsWith(' ') && !out.startsWith(' ') && !isCjkOrKana(out.first())) {
             out = " $out"
         }
@@ -309,6 +314,22 @@ object ComponentAstProjector {
             out = "$out "
         }
         return out
+    }
+
+    /**
+     * Removes awkward machine-translation spaces between adjacent CJK characters or CJK punctuation
+     * (e.g. `"国王的 招募"` -> `"国王的招募"`, `"粒子 数量 ， 还能"` -> `"粒子数量，还能"`), while keeping
+     * natural spacing between CJK and Latin/digits (`"按住 Shift 以按 5 修改"`).
+     */
+    internal fun normalizeCjkSpacing(text: String): String {
+        if (text.length < 3 || !text.contains(' ')) return text
+        var cur = text
+        var next = CJK_BETWEEN_SPACES_REGEX.replace(cur, "$1$2")
+        while (next != cur) {
+            cur = next
+            next = CJK_BETWEEN_SPACES_REGEX.replace(cur, "$1$2")
+        }
+        return cur
     }
 
     private fun isCjkOrKana(ch: Char): Boolean {
@@ -366,7 +387,30 @@ object ComponentAstProjector {
         }
     }
 
+    private fun <S> hasStructuralFixedPieceBetweenSlots(pieces: List<FlatPiece<S>>): Boolean {
+        val firstSlot = pieces.indexOfFirst { it is FlatPiece.TranslatableSlot }
+        val lastSlot = pieces.indexOfLast { it is FlatPiece.TranslatableSlot }
+        if (firstSlot < 0 || lastSlot <= firstSlot) return false
+        for (idx in (firstSlot + 1) until lastSlot) {
+            val piece = pieces[idx] as? FlatPiece.FixedPiece ?: continue
+            when (val c = piece.content) {
+                is NodeContent.ImmutableAtom -> return true
+                is NodeContent.Text -> {
+                    var i = 0
+                    while (i < c.value.length) {
+                        val cp = c.value.codePointAt(i)
+                        if (cp == '\n'.code || cp == '\r'.code || isCustomTexturePua(cp)) {
+                            return true
+                        }
+                        i += Character.charCount(cp)
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     private fun isCustomTexturePua(cp: Int): Boolean {
-        return cp in 0xE000..0xF8FF || cp in 0xC0000..0x10FFFF
+        return FancyFontNormalizer.isCustomTexturePua(cp)
     }
 }
